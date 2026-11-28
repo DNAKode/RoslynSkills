@@ -232,7 +232,7 @@ public sealed class Pass5CliAndMcpTests
                 }
             }
 
-            // 2. Slim mode: 12 tools within < 8 KB, auto-binds on roslyn_context, serves roslyn_search & SHA-256 tx.
+            // 2. Slim mode: 13 tools within < 8 KB, auto-binds on roslyn_context, serves roslyn_member, roslyn_search & SHA-256 tx.
             using Process slimMcp = StartMcpProcess(mcpDll, root, "--mode", "slim");
             try
             {
@@ -241,7 +241,7 @@ public sealed class Pass5CliAndMcpTests
                 using (listResp)
                 {
                     JsonElement tools = listResp.RootElement.GetProperty("result").GetProperty("tools");
-                    Assert.Equal(12, tools.GetArrayLength());
+                    Assert.Equal(13, tools.GetArrayLength());
                     Assert.True(listBytes < 8192, $"Slim tools/list must be < 8192 bytes, got {listBytes} bytes.");
                 }
 
@@ -366,6 +366,38 @@ public sealed class Pass5CliAndMcpTests
                     Assert.True(textDoc.RootElement.GetProperty("ok").GetBoolean(), textJson);
                     Assert.Equal("ctx.read_window", textDoc.RootElement.GetProperty("commandId").GetString());
                     Assert.Contains("return 42;", textDoc.RootElement.GetProperty("data").GetProperty("content").GetString());
+                }
+
+                // Seventh call: roslyn_member returns full method body zero-disk from warm overlay index!
+                using (JsonDocument memberResp = await SendMcpAsync(slimMcp, 9, "tools/call", new
+                {
+                    name = "roslyn_member",
+                    arguments = new { symbol = "Lib.Service.Leaf", mode = "body" },
+                }))
+                {
+                    string textJson = memberResp.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+                    using JsonDocument textDoc = JsonDocument.Parse(textJson);
+                    Assert.True(textDoc.RootElement.GetProperty("ok").GetBoolean(), textJson);
+                    Assert.Equal("ctx.member_source", textDoc.RootElement.GetProperty("commandId").GetString());
+                    JsonElement data = textDoc.RootElement.GetProperty("data");
+                    Assert.Equal("workspace_overlay_index", data.GetProperty("text_source").GetString());
+                    Assert.Contains("return 42;", data.GetProperty("source").GetProperty("text").GetString());
+                }
+
+                // Eighth call: roslyn_nav_symbol with include_body returns full declaration body zero-disk.
+                using (JsonDocument navSymResp = await SendMcpAsync(slimMcp, 10, "tools/call", new
+                {
+                    name = "roslyn_nav_symbol",
+                    arguments = new { symbol = "Lib.Service.Leaf", include_body = true },
+                }))
+                {
+                    string textJson = navSymResp.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+                    using JsonDocument textDoc = JsonDocument.Parse(textJson);
+                    Assert.True(textDoc.RootElement.GetProperty("ok").GetBoolean(), textJson);
+                    Assert.Equal("nav.go_to_definition", textDoc.RootElement.GetProperty("commandId").GetString());
+                    JsonElement data = textDoc.RootElement.GetProperty("data");
+                    Assert.Equal("workspace_overlay_index", data.GetProperty("text_source").GetString());
+                    Assert.Contains("return 42;", data.GetProperty("definitions")[0].GetProperty("body").GetString());
                 }
             }
             finally

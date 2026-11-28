@@ -39,7 +39,7 @@ public sealed class SymbolContextCommand : IAgentCommand
 
             InputParsing.TryGetRequiredInt(input, "line", errors, out _, minValue: 1, maxValue: 1_000_000);
             InputParsing.TryGetRequiredInt(input, "column", errors, out _, minValue: 1, maxValue: 1_000_000);
-            if (!File.Exists(filePath))
+            if (!File.Exists(filePath) && !ExistsInHotWorkspace(input, filePath))
             {
                 errors.Add(new CommandError("file_not_found", $"Input file '{filePath}' does not exist."));
             }
@@ -56,7 +56,7 @@ public sealed class SymbolContextCommand : IAgentCommand
         InputParsing.ValidateOptionalBool(input, "include_implementations", errors);
         InputParsing.ValidateOptionalBool(input, "include_diagnostics", errors);
         InputParsing.ValidateOptionalBool(input, "include_line_numbers", errors);
-        InputParsing.ValidateOptionalInt(input, "max_definition_lines", errors, minValue: 1, maxValue: 500);
+        InputParsing.ValidateOptionalInt(input, "max_definition_lines", errors, minValue: 1, maxValue: 1_000);
         InputParsing.ValidateOptionalInt(input, "max_references", errors, minValue: 0, maxValue: 200);
         InputParsing.ValidateOptionalInt(input, "max_callers", errors, minValue: 0, maxValue: 200);
         InputParsing.ValidateOptionalInt(input, "max_callees", errors, minValue: 0, maxValue: 200);
@@ -81,7 +81,7 @@ public sealed class SymbolContextCommand : IAgentCommand
         bool includeImplementations = InputParsing.GetOptionalBool(input, "include_implementations", defaultValue: true);
         bool includeDiagnostics = InputParsing.GetOptionalBool(input, "include_diagnostics", defaultValue: true);
         bool includeLineNumbers = InputParsing.GetOptionalBool(input, "include_line_numbers", defaultValue: true);
-        int maxDefinitionLines = InputParsing.GetOptionalInt(input, "max_definition_lines", defaultValue: brief ? 50 : 120, minValue: 1, maxValue: 500);
+        int maxDefinitionLines = InputParsing.GetOptionalInt(input, "max_definition_lines", defaultValue: brief ? 80 : 200, minValue: 1, maxValue: 1_000);
         int defContextBefore = InputParsing.GetOptionalInt(input, "definition_context_before", defaultValue: 2, minValue: 0, maxValue: 30);
         int defContextAfter = InputParsing.GetOptionalInt(input, "definition_context_after", defaultValue: 2, minValue: 0, maxValue: 30);
         int maxReferences = InputParsing.GetOptionalInt(input, "max_references", defaultValue: brief ? 20 : 50, minValue: 0, maxValue: 200);
@@ -481,6 +481,20 @@ public sealed class SymbolContextCommand : IAgentCommand
         };
 
         return new CommandExecutionResult(data, Array.Empty<CommandError>());
+    }
+
+    private static bool ExistsInHotWorkspace(JsonElement input, string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return false;
+        }
+
+        string? workspaceHandle = WorkspaceInput.GetOptionalWorkspaceHandle(input);
+        return !string.IsNullOrWhiteSpace(workspaceHandle) &&
+               WorkspaceHostStoreProvider.Current.TryGet(workspaceHandle, out HostedWorkspace? hosted) &&
+               hosted is not null &&
+               hosted.Workspace.TryGetTreeByPath(filePath, out _);
     }
 
     private static string SingleLinePreview(string? snippet)

@@ -136,7 +136,7 @@ internal static class Program
 
                             string protocolVersion = ResolveProtocolVersion(@params);
                             string instructions = ActiveMode == McpToolMode.Slim
-                                ? "Roslyn-backed C# navigation, mindspace context, search, diagnostics, and edits (slim mode: 12 tools). Auto-binds a warm WorkspaceHost daemon; in git worktrees ALWAYS pass workspace_path (worktree root or .slnx/.sln). Call directly without reading schema JSON files unless rejected. Cheat-sheet: roslyn_context({symbol|(file_path,line,column), workspace_path?, brief?}); roslyn_search({pattern|patterns?, mode?: literal|regex, syntax_filter?: code|declarations|invocations|identifiers|comments|strings, whole_word?, file_path?, roots?, workspace_path?, max_results?, brief?}); roslyn_diag_snapshot({directory_path?, file_paths?, workspace_path?, include_diagnostics?, severity_filter?: [\"Error\"|\"Warning\"], brief?, require_workspace?}); roslyn_nav_symbol({symbol|(file_path,line,column)|(file_path,symbol_name), workspace_path?}); roslyn_nav_references({symbol|symbols|(file_path,line,column), workspace_path?, max_results?}); roslyn_nav_invocations({symbol|symbols|(file_path,line,column), workspace_path?, brief?, max_results?}); roslyn_nav_call_hierarchy({symbol|(file_path,line,column), workspace_path?, direction?: incoming|outgoing|both, max_depth?, brief?}); roslyn_nav_implementations({symbol|(file_path,line,column), workspace_path?, max_results?}); roslyn_edit_rename({symbol|(file_path,line,column), new_name, apply?, workspace_path?}); roslyn_edit_transaction({operations, file_path?, expected_sha256?, expected_file_hashes?, apply?, atomic?, include_diagnostics?, workspace_path?}); roslyn_edit_code_fix({file_path, diagnostic_id?, line?, column?, fix_title?, apply?, workspace_path?}); roslyn_run({command_id, input}) for ctx.read_window, ctx.file_outline, edit.change_signature, nav.call_path, analyze.impact_slice, query.batch, workspace.*, daemon.list, daemon.stop."
+                                ? "Roslyn-backed C# navigation, mindspace context, method bodies, search, diagnostics, and edits (slim mode: 13 tools). Auto-binds a warm WorkspaceHost daemon; in git worktrees ALWAYS pass workspace_path (worktree root or .slnx/.sln). Call directly without reading schema JSON files unless rejected. Cheat-sheet: roslyn_context({symbol|(file_path,line,column), workspace_path?, max_definition_lines?, brief?}); roslyn_member({symbol|(file_path,(member_name|(line,column))), mode?: member|body, include_line_numbers?, max_chars?, workspace_path?, brief?}) [prefer over ctx.read_window for full method/member bodies zero-disk]; roslyn_search({pattern|patterns?, mode?: literal|regex, syntax_filter?: code|declarations|invocations|identifiers|comments|strings, whole_word?, file_path?, roots?, workspace_path?, max_results?, brief?}); roslyn_diag_snapshot({directory_path?, file_paths?, workspace_path?, include_diagnostics?, severity_filter?: [\"Error\"|\"Warning\"], brief?, require_workspace?}); roslyn_nav_symbol({symbol|(file_path,line,column)|(file_path,symbol_name), include_body?, max_body_lines?, workspace_path?}); roslyn_nav_references({symbol|symbols|(file_path,line,column), workspace_path?, max_results?}); roslyn_nav_invocations({symbol|symbols|(file_path,line,column), workspace_path?, brief?, max_results?}); roslyn_nav_call_hierarchy({symbol|(file_path,line,column), workspace_path?, direction?: incoming|outgoing|both, max_depth?, brief?}); roslyn_nav_implementations({symbol|(file_path,line,column), workspace_path?, max_results?}); roslyn_edit_rename({symbol|(file_path,line,column), new_name, apply?, workspace_path?}); roslyn_edit_transaction({operations, file_path?, expected_sha256?, expected_file_hashes?, apply?, atomic?, include_diagnostics?, workspace_path?}); roslyn_edit_code_fix({file_path, diagnostic_id?, line?, column?, fix_title?, apply?, workspace_path?}); roslyn_run({command_id, input}) for ctx.read_window, ctx.file_outline, edit.change_signature, nav.call_path, analyze.impact_slice, query.batch, workspace.*, daemon.list, daemon.stop."
                                 : "Roslyn-backed C# navigation, diagnostics, and edits. Tool names map from command ids via roslyn_<command_id_with_underscores>. Resource template invocation is available via roslyn://command/{commandId}.";
                             await WriteInitializeResponseAsync(output, idElement, protocolVersion, instructions).ConfigureAwait(false);
                             break;
@@ -660,6 +660,10 @@ internal static class Program
                 commandId = "ctx.symbol_context";
                 return true;
 
+            case "roslyn_member":
+                commandId = "ctx.member_source";
+                return true;
+
             case "roslyn_nav_symbol":
                 // Support both solution-wide declaration jump (nav.go_to_definition via symbol or file/line/col)
                 // and file-scoped identifier lookup (nav.find_symbol via file_path + symbol_name without line).
@@ -1017,7 +1021,7 @@ internal static class Program
 
         JsonObject runGeneric = new()
         {
-            ["command_id"] = new JsonObject { ["type"] = "string", ["description"] = "ctx.read_window, ctx.file_outline, edit.change_signature, nav.call_path, analyze.impact_slice, query.batch, workspace.*, daemon.list, daemon.stop" },
+            ["command_id"] = new JsonObject { ["type"] = "string", ["description"] = "ctx.member_source, ctx.read_window, ctx.file_outline, edit.change_signature, nav.call_path, analyze.impact_slice, query.batch, workspace.*, daemon.list, daemon.stop" },
             ["input"] = new JsonObject { ["type"] = "object" },
         };
 
@@ -1043,14 +1047,21 @@ internal static class Program
                 "One-call symbol mindspace: def + refs + interface callers + impls + diag.",
                 readOnly: true,
                 "ctx.symbol_context",
-                ["symbol", "file_path", "line", "column", "workspace_path", "include_definition", "include_references", "include_callers", "include_callees", "include_implementations", "include_diagnostics", "brief"],
+                ["symbol", "file_path", "line", "column", "workspace_path", "include_definition", "max_definition_lines", "include_references", "include_callers", "include_callees", "include_implementations", "include_diagnostics", "brief"],
+                requiredOverride: []),
+            SlimTool(
+                "roslyn_member",
+                "Zero-disk full method/member body read by symbol, name, or location.",
+                readOnly: true,
+                "ctx.member_source",
+                ["symbol", "file_path", "member_name", "line", "column", "mode", "include_line_numbers", "include_trivia", "focus_text", "max_chars", "workspace_path", "brief"],
                 requiredOverride: []),
             SlimTool(
                 "roslyn_nav_symbol",
-                "Go to definition or find symbol_name in file.",
+                "Go to definition or find symbol_name in file (with optional body).",
                 readOnly: true,
                 "nav.go_to_definition",
-                ["symbol", "file_path", "line", "column", "workspace_path", "brief"],
+                ["symbol", "file_path", "line", "column", "include_body", "max_body_lines", "workspace_path", "brief"],
                 requiredOverride: [],
                 extraProps: static p =>
                 {

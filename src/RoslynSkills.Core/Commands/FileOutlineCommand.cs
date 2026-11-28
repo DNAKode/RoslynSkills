@@ -29,7 +29,7 @@ public sealed class FileOutlineCommand : IAgentCommand
             return errors;
         }
 
-        if (!File.Exists(filePath))
+        if (!File.Exists(filePath) && !ExistsInHotWorkspace(input, filePath))
         {
             errors.Add(new CommandError("file_not_found", $"Input file '{filePath}' does not exist."));
         }
@@ -45,7 +45,7 @@ public sealed class FileOutlineCommand : IAgentCommand
             return new CommandExecutionResult(null, errors);
         }
 
-        if (!File.Exists(filePath))
+        if (!File.Exists(filePath) && !ExistsInHotWorkspace(input, filePath))
         {
             return new CommandExecutionResult(
                 null,
@@ -63,15 +63,16 @@ public sealed class FileOutlineCommand : IAgentCommand
         SourceText sourceText;
         string language;
         string syntaxSource;
-        if (TryGetHotWorkspaceSyntaxTree(input, filePath, cancellationToken, out SyntaxTree? cachedTree, out SourceText? cachedSourceText, out string? cachedLanguage) &&
+        if (TryGetHotWorkspaceSyntaxTree(input, filePath, cancellationToken, out SyntaxTree? cachedTree, out SourceText? cachedSourceText, out string? cachedLanguage, out string? cachedSyntaxSource) &&
             cachedTree is not null &&
             cachedSourceText is not null &&
-            cachedLanguage is not null)
+            cachedLanguage is not null &&
+            cachedSyntaxSource is not null)
         {
             syntaxTree = cachedTree;
             sourceText = cachedSourceText;
             language = cachedLanguage;
-            syntaxSource = "hot_workspace";
+            syntaxSource = cachedSyntaxSource;
         }
         else
         {
@@ -120,11 +121,13 @@ public sealed class FileOutlineCommand : IAgentCommand
         CancellationToken cancellationToken,
         out SyntaxTree? syntaxTree,
         out SourceText? sourceText,
-        out string? language)
+        out string? language,
+        out string? syntaxSource)
     {
         syntaxTree = null;
         sourceText = null;
         language = null;
+        syntaxSource = null;
 
         string? workspaceHandle = WorkspaceInput.GetOptionalWorkspaceHandle(input);
         if (string.IsNullOrWhiteSpace(workspaceHandle) ||
@@ -132,6 +135,19 @@ public sealed class FileOutlineCommand : IAgentCommand
             hosted is null)
         {
             return false;
+        }
+
+        string fullPath = Path.GetFullPath(filePath);
+        if (hosted.OverlayIndex.TryGetDocument(hosted.Workspace, fullPath, out OverlayDocumentEntry? overlayEntry, cancellationToken) &&
+            overlayEntry is not null)
+        {
+            syntaxTree = overlayEntry.SyntaxTree;
+            sourceText = overlayEntry.SourceText;
+            language = string.IsNullOrWhiteSpace(syntaxTree.Options.Language)
+                ? CommandLanguageServices.DetectLanguageFromFilePath(fullPath)
+                : syntaxTree.Options.Language;
+            syntaxSource = "workspace_overlay_index";
+            return true;
         }
 
         if (!hosted.Workspace.TryGetTreeByPath(filePath, out SyntaxTree? cachedTree) || cachedTree is null)
@@ -146,7 +162,22 @@ public sealed class FileOutlineCommand : IAgentCommand
         language = string.IsNullOrWhiteSpace(cachedTree.Options.Language)
             ? CommandLanguageServices.DetectLanguageFromFilePath(filePath)
             : cachedTree.Options.Language;
+        syntaxSource = "hot_workspace";
         return true;
+    }
+
+    private static bool ExistsInHotWorkspace(JsonElement input, string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return false;
+        }
+
+        string? workspaceHandle = WorkspaceInput.GetOptionalWorkspaceHandle(input);
+        return !string.IsNullOrWhiteSpace(workspaceHandle) &&
+               WorkspaceHostStoreProvider.Current.TryGet(workspaceHandle, out HostedWorkspace? hosted) &&
+               hosted is not null &&
+               hosted.Workspace.TryGetTreeByPath(filePath, out _);
     }
 
     private static CommandExecutionResult ExecuteCSharp(

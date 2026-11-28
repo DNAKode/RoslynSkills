@@ -840,4 +840,72 @@ public sealed class Pass5CommandsTests
             try { Directory.Delete(root, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task MemberSourceAndGoToDefinition_ReadFullBodyZeroDiskFromOverlayIndex()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"roslynskills-p9-member-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(Path.Combine(root, "Lib"));
+        string? workspaceHandle = null;
+        try
+        {
+            (string slnxPath, string alphaPath, string _) = await CreateTwoFileSolutionAsync(root);
+            workspaceHandle = await PreloadWorkspaceAsync(slnxPath);
+
+            MemberSourceCommand memberCmd = new();
+            CommandExecutionResult bySymbolRes = await memberCmd.ExecuteAsync(
+                JsonSerializer.SerializeToElement(new
+                {
+                    workspace_handle = workspaceHandle,
+                    workspace_path = slnxPath,
+                    symbol = "Lib.Alpha.CallBoth",
+                    mode = "body",
+                }),
+                CancellationToken.None);
+            Assert.True(bySymbolRes.Ok, JsonSerializer.Serialize(bySymbolRes.Errors));
+            JsonElement bySymbolData = JsonSerializer.SerializeToElement(bySymbolRes.Data);
+            Assert.Equal("workspace_overlay_index", bySymbolData.GetProperty("text_source").GetString());
+            string? sha = bySymbolData.GetProperty("file_sha256").GetString();
+            Assert.False(string.IsNullOrWhiteSpace(sha));
+            Assert.Equal("CallBoth", bySymbolData.GetProperty("member").GetProperty("member_name").GetString());
+            Assert.Contains("AlphaHelper() + beta.BetaWork()", bySymbolData.GetProperty("source").GetProperty("text").GetString(), StringComparison.Ordinal);
+
+            CommandExecutionResult byFileRes = await memberCmd.ExecuteAsync(
+                JsonSerializer.SerializeToElement(new
+                {
+                    workspace_handle = workspaceHandle,
+                    file_path = alphaPath,
+                    member_name = "AlphaHelper",
+                    mode = "member",
+                }),
+                CancellationToken.None);
+            Assert.True(byFileRes.Ok, JsonSerializer.Serialize(byFileRes.Errors));
+            JsonElement byFileData = JsonSerializer.SerializeToElement(byFileRes.Data);
+            Assert.Equal("workspace_overlay_index", byFileData.GetProperty("text_source").GetString());
+            Assert.Equal(sha, byFileData.GetProperty("file_sha256").GetString());
+
+            GoToDefinitionCommand defCmd = new();
+            CommandExecutionResult defRes = await defCmd.ExecuteAsync(
+                JsonSerializer.SerializeToElement(new
+                {
+                    workspace_handle = workspaceHandle,
+                    workspace_path = slnxPath,
+                    symbol = "Lib.Alpha.CallBoth",
+                    include_body = true,
+                }),
+                CancellationToken.None);
+            Assert.True(defRes.Ok, JsonSerializer.Serialize(defRes.Errors));
+            JsonElement defData = JsonSerializer.SerializeToElement(defRes.Data);
+            Assert.Equal("workspace_overlay_index", defData.GetProperty("text_source").GetString());
+            Assert.Equal(sha, defData.GetProperty("file_sha256").GetString());
+            JsonElement firstDef = defData.GetProperty("definitions")[0];
+            Assert.Equal("workspace_overlay_index", firstDef.GetProperty("text_source").GetString());
+            Assert.Contains("AlphaHelper() + beta.BetaWork()", firstDef.GetProperty("body").GetString(), StringComparison.Ordinal);
+        }
+        finally
+        {
+            await CloseWorkspaceQuietlyAsync(workspaceHandle);
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
 }

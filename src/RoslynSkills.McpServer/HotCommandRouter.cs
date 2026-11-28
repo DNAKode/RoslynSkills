@@ -548,10 +548,10 @@ internal sealed class HotCommandRouter : IAsyncDisposable
         (bool hasBinding, string? boundAlias, string? boundHandle, string? boundWorkspacePath) = ResolveBinding(session, input, alias);
 
         // If no daemon/alias is bound yet, auto-bind on the first semantic workspace-scoped call when a solution/project exists,
-        // or on ctx.search_text when workspace_path is explicitly provided.
+        // or on HotWorkspaceOptional zero-disk commands when workspace_path is explicitly provided.
         bool canAutoBind = AutoBindEnabled &&
                            (!command.Descriptor.HotWorkspaceOptional ||
-                            (string.Equals(commandId, "ctx.search_text", StringComparison.Ordinal) &&
+                            (commandId is "ctx.search_text" or "ctx.file_outline" or "ctx.read_window" &&
                              HasNonEmptyString(input, "workspace_path")));
         if (!hasBinding || !session.HasLiveConnectionOrManifest())
         {

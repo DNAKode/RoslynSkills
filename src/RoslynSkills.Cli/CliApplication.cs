@@ -3380,6 +3380,12 @@ Workflow:
                 break;
 
             case "ctx.member_source":
+                if (positionalArgs.Length == 0 &&
+                    (options.ContainsKey("symbol") || options.ContainsKey("symbol_name")))
+                {
+                    break;
+                }
+
                 if (positionalArgs.Length == 1 && options.ContainsKey("member_name"))
                 {
                     input["file_path"] = NormalizeCliPathValue(positionalArgs[0]);
@@ -3396,7 +3402,7 @@ Workflow:
                     error = ErrorEnvelope(
                         commandId: "cli",
                         code: "invalid_args",
-                        message: BuildUsageMessage(commandId, "ctx.member_source <file-path> <line> <column> [member|body] [--option value ...] OR ctx.member_source <file-path>:<line>:<column> [member|body] [--option value ...] OR ctx.member_source <file-path> --member-name <name> [--option value ...]"));
+                        message: BuildUsageMessage(commandId, "ctx.member_source <file-path> <line> <column> [member|body] [--option value ...] OR ctx.member_source <file-path>:<line>:<column> [member|body] [--option value ...] OR ctx.member_source <file-path> --member-name <name> [--option value ...] OR ctx.member_source --symbol <Type.Member> [--option value ...]"));
                     return false;
                 }
 

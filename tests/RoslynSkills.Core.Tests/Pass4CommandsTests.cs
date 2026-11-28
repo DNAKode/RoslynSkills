@@ -73,7 +73,7 @@ public sealed class Pass4CommandsTests
                 CancellationToken.None);
             Assert.True(hotResult.Ok);
             JsonElement hotData = JsonSerializer.SerializeToElement(hotResult.Data);
-            Assert.Equal("hot_workspace", hotData.GetProperty("summary").GetProperty("syntax_source").GetString());
+            Assert.Equal("workspace_overlay_index", hotData.GetProperty("summary").GetProperty("syntax_source").GetString());
             Assert.Equal(1, hotData.GetProperty("summary").GetProperty("type_count").GetInt32());
             Assert.Equal(2, hotData.GetProperty("summary").GetProperty("member_count").GetInt32());
 

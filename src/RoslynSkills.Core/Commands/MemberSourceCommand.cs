@@ -25,32 +25,47 @@ public sealed class MemberSourceCommand : IAgentCommand
     public IReadOnlyList<CommandError> Validate(JsonElement input)
     {
         List<CommandError> errors = new();
-        if (!InputParsing.TryGetRequiredString(input, "file_path", errors, out string filePath))
-        {
-            return errors;
-        }
+        string? symbolQuery = SymbolQueryResolution.GetOptionalSymbolQuery(input);
+        bool hasSymbolAnchor = !string.IsNullOrWhiteSpace(symbolQuery);
 
+        string? filePath = GetOptionalTrimmedString(input, "file_path");
         string? memberName = GetOptionalTrimmedString(input, "member_name");
-        if (string.IsNullOrWhiteSpace(memberName))
+
+        if (hasSymbolAnchor)
         {
-            InputParsing.TryGetRequiredInt(input, "line", errors, out _, minValue: 1, maxValue: 1_000_000);
-            InputParsing.TryGetRequiredInt(input, "column", errors, out _, minValue: 1, maxValue: 1_000_000);
+            WorkspaceInput.TryGetRequiredWorkspaceTarget(input, errors, out _, out _);
+            InputParsing.ValidateOptionalInt(input, "line", errors, minValue: 1, maxValue: 1_000_000);
+            InputParsing.ValidateOptionalInt(input, "column", errors, minValue: 1, maxValue: 1_000_000);
         }
         else
         {
-            InputParsing.ValidateOptionalInt(input, "line", errors, minValue: 1, maxValue: 1_000_000);
-            InputParsing.ValidateOptionalInt(input, "column", errors, minValue: 1, maxValue: 1_000_000);
+            if (!InputParsing.TryGetRequiredString(input, "file_path", errors, out filePath))
+            {
+                return errors;
+            }
+
+            if (string.IsNullOrWhiteSpace(memberName))
+            {
+                InputParsing.TryGetRequiredInt(input, "line", errors, out _, minValue: 1, maxValue: 1_000_000);
+                InputParsing.TryGetRequiredInt(input, "column", errors, out _, minValue: 1, maxValue: 1_000_000);
+            }
+            else
+            {
+                InputParsing.ValidateOptionalInt(input, "line", errors, minValue: 1, maxValue: 1_000_000);
+                InputParsing.ValidateOptionalInt(input, "column", errors, minValue: 1, maxValue: 1_000_000);
+            }
+
+            if (!File.Exists(filePath) && !ExistsInHotWorkspace(input, filePath))
+            {
+                errors.Add(new CommandError("file_not_found", $"Input file '{filePath}' does not exist."));
+            }
         }
 
         WorkspaceInput.ValidateOptionalWorkspacePath(input, errors);
         WorkspaceInput.ValidateOptionalWorkspaceHandle(input, errors);
         InputParsing.ValidateOptionalBool(input, "require_workspace", errors);
         InputParsing.ValidateOptionalBool(input, "include_edit_target_text", errors);
-
-        if (!File.Exists(filePath))
-        {
-            errors.Add(new CommandError("file_not_found", $"Input file '{filePath}' does not exist."));
-        }
+        InputParsing.ValidateOptionalInt(input, "max_chars", errors, minValue: 200, maxValue: 200_000);
 
         if (input.TryGetProperty("mode", out JsonElement modeProperty) &&
             modeProperty.ValueKind == JsonValueKind.String)
@@ -67,29 +82,18 @@ public sealed class MemberSourceCommand : IAgentCommand
 
     public async Task<CommandExecutionResult> ExecuteAsync(JsonElement input, CancellationToken cancellationToken)
     {
-        List<CommandError> errors = new();
-        if (!InputParsing.TryGetRequiredString(input, "file_path", errors, out string filePath))
+        IReadOnlyList<CommandError> validationErrors = Validate(input);
+        if (validationErrors.Count > 0)
         {
-            return new CommandExecutionResult(null, errors);
+            return new CommandExecutionResult(null, validationErrors);
         }
 
+        string? symbolQuery = SymbolQueryResolution.GetOptionalSymbolQuery(input);
+        bool hasSymbolAnchor = !string.IsNullOrWhiteSpace(symbolQuery);
         string? requestedMemberName = GetOptionalTrimmedString(input, "member_name");
         bool hasMemberNameAnchor = !string.IsNullOrWhiteSpace(requestedMemberName);
         int line = InputParsing.GetOptionalInt(input, "line", defaultValue: 0, minValue: 0, maxValue: 1_000_000);
         int column = InputParsing.GetOptionalInt(input, "column", defaultValue: 0, minValue: 0, maxValue: 1_000_000);
-        if (!hasMemberNameAnchor &&
-            (!InputParsing.TryGetRequiredInt(input, "line", errors, out line, minValue: 1, maxValue: 1_000_000) ||
-             !InputParsing.TryGetRequiredInt(input, "column", errors, out column, minValue: 1, maxValue: 1_000_000)))
-        {
-            return new CommandExecutionResult(null, errors);
-        }
-
-        if (!File.Exists(filePath))
-        {
-            return new CommandExecutionResult(
-                null,
-                new[] { new CommandError("file_not_found", $"Input file '{filePath}' does not exist.") });
-        }
 
         string modeRaw = "member";
         if (input.TryGetProperty("mode", out JsonElement modeProperty) &&
@@ -115,117 +119,256 @@ public sealed class MemberSourceCommand : IAgentCommand
         bool includeEditTargetText = InputParsing.GetOptionalBool(input, "include_edit_target_text", defaultValue: includeEditTargetTextDefault);
         int contextBefore = InputParsing.GetOptionalInt(input, "context_lines_before", defaultValue: 0, minValue: 0, maxValue: 500);
         int contextAfter = InputParsing.GetOptionalInt(input, "context_lines_after", defaultValue: 0, minValue: 0, maxValue: 500);
-        int maxChars = InputParsing.GetOptionalInt(input, "max_chars", defaultValue: 8_000, minValue: 200, maxValue: 200_000);
+        int maxChars = InputParsing.GetOptionalInt(input, "max_chars", defaultValue: 32_000, minValue: 200, maxValue: 200_000);
 
         string? workspacePath = WorkspaceInput.GetOptionalWorkspacePath(input);
         string? workspaceHandle = WorkspaceInput.GetOptionalWorkspaceHandle(input);
         bool requireWorkspace = InputParsing.GetOptionalBool(input, "require_workspace", defaultValue: false);
 
-        CommandFileAnalysis analysis = await CommandFileAnalysis.LoadAsync(filePath, cancellationToken, workspacePath, workspaceHandle).ConfigureAwait(false);
-        CommandExecutionResult? workspaceError = WorkspaceGuard.RequireWorkspaceIfRequested(Descriptor.Id, requireWorkspace, analysis);
-        if (workspaceError is not null)
-        {
-            return workspaceError;
-        }
-
-        if (!hasMemberNameAnchor && line > analysis.SourceText.Lines.Count)
-        {
-            return new CommandExecutionResult(
-                null,
-                new[] { new CommandError("invalid_input", $"Requested line '{line}' exceeds file line count ({analysis.SourceText.Lines.Count}).") });
-        }
+        HostedWorkspace? hosted = TryGetHostedWorkspace(workspaceHandle);
 
         SyntaxNode memberNode;
         TextSpan targetSpan;
         ISymbol? symbol;
         string memberName;
+        string resolvedFilePath;
+        SourceText sourceText;
+        WorkspaceContextInfo workspaceContext;
+        string textSource;
+        string? fileSha256 = null;
 
-        if (hasMemberNameAnchor)
+        if (hasSymbolAnchor)
         {
-            CommandExecutionResult? resolved = TryResolveMemberByName(
-                analysis,
-                requestedMemberName!,
-                mode,
-                includeTrivia,
-                cancellationToken,
-                out memberNode!,
-                out targetSpan,
-                out symbol,
-                out memberName);
-
-            if (resolved is not null)
+            (SymbolQueryResult? symResult, CommandExecutionResult? symError) = await SymbolQueryResolution.ResolveAsync(
+                input,
+                symbolQuery!,
+                workspacePath,
+                targetPredicate: null,
+                invalidTargetMessageFormat: string.Empty,
+                allowSameTypeOverloads: false,
+                cancellationToken).ConfigureAwait(false);
+            if (symError is not null || symResult is null)
             {
-                return resolved;
+                return symError!;
             }
 
-            LinePosition anchorPosition = analysis.SourceText.Lines.GetLinePosition(memberNode.SpanStart);
-            line = anchorPosition.Line + 1;
-            column = anchorPosition.Character + 1;
-        }
-        else if (string.Equals(analysis.Language, LanguageNames.VisualBasic, StringComparison.Ordinal))
-        {
-            SyntaxToken anchorToken = analysis.FindAnchorToken(line, column);
-            SyntaxNode? anchorNode = anchorToken.Parent;
-            if (anchorNode is null)
+            ISymbol resolvedSymbol = SolutionSearchScope.NormalizePositionalRecordProperty(symResult.Symbols[0]);
+            SyntaxReference? declRef = resolvedSymbol.DeclaringSyntaxReferences.FirstOrDefault();
+            SyntaxTree? declTree = declRef?.SyntaxTree
+                ?? resolvedSymbol.Locations.FirstOrDefault(l => l.IsInSource && l.SourceTree is not null)?.SourceTree;
+            if (declTree is null || string.IsNullOrWhiteSpace(declTree.FilePath))
             {
                 return new CommandExecutionResult(
                     null,
-                    new[] { new CommandError("invalid_target", "No syntax node exists at the provided location.") });
+                    new[] { new CommandError("symbol_in_metadata", $"Symbol '{resolvedSymbol.ToDisplayString()}' has no source declaration in the workspace.") });
             }
 
-            SyntaxNode? vbMemberNode = FindVbMemberNode(anchorNode, preferBodyContainer: mode == SourceMode.Body);
-            if (vbMemberNode is null)
+            resolvedFilePath = Path.GetFullPath(declTree.FilePath);
+            if (hosted is not null &&
+                hosted.OverlayIndex.TryGetDocument(hosted.Workspace, resolvedFilePath, out OverlayDocumentEntry? overlayDoc, cancellationToken) &&
+                overlayDoc is not null)
             {
-                return new CommandExecutionResult(
-                    null,
-                    new[] { new CommandError("invalid_target", "The provided line/column does not resolve to a member declaration.") });
+                sourceText = overlayDoc.SourceText;
+                declTree = overlayDoc.SyntaxTree;
+                fileSha256 = overlayDoc.GetTextSha256();
+                textSource = "workspace_overlay_index";
+            }
+            else
+            {
+                sourceText = await declTree.GetTextAsync(cancellationToken).ConfigureAwait(false);
+                textSource = hosted is not null ? "hot_workspace" : "disk";
+                fileSha256 = EditFileText.TryComputeFileSha256(resolvedFilePath);
             }
 
-            memberNode = vbMemberNode;
-            targetSpan = ResolveVbTargetSpan(memberNode, mode, includeTrivia);
-            symbol = GetVbMemberSymbol(memberNode, analysis.SemanticModel, cancellationToken);
-            memberName = GetVbMemberName(memberNode, symbol);
+            SyntaxNode declRoot = await declTree.GetRootAsync(cancellationToken).ConfigureAwait(false);
+            TextSpan declSpan = declRef is not null
+                ? declRef.Span
+                : resolvedSymbol.Locations.First(l => l.IsInSource).SourceSpan;
+
+            string language = string.Equals(declTree.Options.Language, LanguageNames.VisualBasic, StringComparison.Ordinal)
+                ? LanguageNames.VisualBasic
+                : LanguageNames.CSharp;
+
+            SyntaxNode rawNode = declRoot.FindNode(declSpan, getInnermostNodeForTie: true);
+            if (string.Equals(language, LanguageNames.VisualBasic, StringComparison.Ordinal))
+            {
+                SyntaxNode? vbMemberNode = FindVbMemberNode(rawNode, preferBodyContainer: mode == SourceMode.Body);
+                if (vbMemberNode is null)
+                {
+                    return new CommandExecutionResult(
+                        null,
+                        new[] { new CommandError("invalid_target", $"Symbol '{resolvedSymbol.ToDisplayString()}' did not resolve to a VB member declaration.") });
+                }
+
+                memberNode = vbMemberNode;
+                targetSpan = ResolveVbTargetSpan(memberNode, mode, includeTrivia);
+                symbol = resolvedSymbol;
+                memberName = GetVbMemberName(memberNode, symbol);
+            }
+            else
+            {
+                CSharpSyntax.MemberDeclarationSyntax? csharpMember = rawNode
+                    .AncestorsAndSelf()
+                    .OfType<CSharpSyntax.MemberDeclarationSyntax>()
+                    .FirstOrDefault(m => m is not CSharpSyntax.BaseNamespaceDeclarationSyntax);
+                if (csharpMember is null)
+                {
+                    return new CommandExecutionResult(
+                        null,
+                        new[] { new CommandError("invalid_target", $"Symbol '{resolvedSymbol.ToDisplayString()}' did not resolve to a C# member declaration.") });
+                }
+
+                memberNode = csharpMember;
+                SyntaxNode targetNode = ResolveCSharpTargetNode(csharpMember, mode);
+                targetSpan = includeTrivia ? targetNode.FullSpan : targetNode.Span;
+                symbol = resolvedSymbol;
+                memberName = GetCSharpMemberName(csharpMember);
+            }
+
+            LinePosition declPos = sourceText.Lines.GetLinePosition(memberNode.SpanStart);
+            line = declPos.Line + 1;
+            column = declPos.Character + 1;
+
+            Document? declDoc = symResult.Workspace.Solution?.GetDocument(declTree);
+            workspaceContext = new WorkspaceContextInfo(
+                mode: "workspace",
+                resolution_source: hosted is not null ? "workspace_handle" : "symbol_resolution",
+                requested_workspace_path: symResult.Workspace.WorkspacePath,
+                resolved_workspace_path: symResult.Workspace.ResolvedWorkspacePath,
+                project_path: declDoc?.Project.FilePath,
+                fallback_reason: null,
+                attempted_workspace_paths: new[] { symResult.Workspace.ResolvedWorkspacePath },
+                workspace_diagnostics: symResult.Workspace.WorkspaceDiagnostics,
+                workspace_cache_mode: hosted is not null ? "process_hot" : "none",
+                workspace_cache_hit: hosted is not null,
+                workspace_kind: symResult.Workspace.WorkspaceKind,
+                project_count: symResult.Workspace.ProjectCount,
+                document_count: symResult.Workspace.DocumentCount,
+                workspace_handle: hosted?.Handle ?? workspaceHandle);
         }
         else
         {
-            SyntaxToken anchorToken = analysis.FindAnchorToken(line, column);
-            SyntaxNode? anchorNode = anchorToken.Parent;
-            if (anchorNode is null)
+            string filePath = GetOptionalTrimmedString(input, "file_path")!;
+            CommandFileAnalysis analysis = await CommandFileAnalysis.LoadAsync(filePath, cancellationToken, workspacePath, workspaceHandle).ConfigureAwait(false);
+            CommandExecutionResult? workspaceError = WorkspaceGuard.RequireWorkspaceIfRequested(Descriptor.Id, requireWorkspace, analysis);
+            if (workspaceError is not null)
+            {
+                return workspaceError;
+            }
+
+            if (!hasMemberNameAnchor && line > analysis.SourceText.Lines.Count)
             {
                 return new CommandExecutionResult(
                     null,
-                    new[] { new CommandError("invalid_target", "No syntax node exists at the provided location.") });
+                    new[] { new CommandError("invalid_input", $"Requested line '{line}' exceeds file line count ({analysis.SourceText.Lines.Count}).") });
             }
 
-            CSharpSyntax.MemberDeclarationSyntax? csharpMember = anchorNode
-                .AncestorsAndSelf()
-                .OfType<CSharpSyntax.MemberDeclarationSyntax>()
-                .FirstOrDefault(m => m is not CSharpSyntax.BaseNamespaceDeclarationSyntax);
-
-            if (csharpMember is null)
+            if (hasMemberNameAnchor)
             {
-                return new CommandExecutionResult(
-                    null,
-                    new[] { new CommandError("invalid_target", "The provided line/column does not resolve to a member declaration.") });
+                CommandExecutionResult? resolved = TryResolveMemberByName(
+                    analysis,
+                    requestedMemberName!,
+                    mode,
+                    includeTrivia,
+                    cancellationToken,
+                    out memberNode!,
+                    out targetSpan,
+                    out symbol,
+                    out memberName);
+
+                if (resolved is not null)
+                {
+                    return resolved;
+                }
+
+                LinePosition anchorPosition = analysis.SourceText.Lines.GetLinePosition(memberNode.SpanStart);
+                line = anchorPosition.Line + 1;
+                column = anchorPosition.Character + 1;
+            }
+            else if (string.Equals(analysis.Language, LanguageNames.VisualBasic, StringComparison.Ordinal))
+            {
+                SyntaxToken anchorToken = analysis.FindAnchorToken(line, column);
+                SyntaxNode? anchorNode = anchorToken.Parent;
+                if (anchorNode is null)
+                {
+                    return new CommandExecutionResult(
+                        null,
+                        new[] { new CommandError("invalid_target", "No syntax node exists at the provided location.") });
+                }
+
+                SyntaxNode? vbMemberNode = FindVbMemberNode(anchorNode, preferBodyContainer: mode == SourceMode.Body);
+                if (vbMemberNode is null)
+                {
+                    return new CommandExecutionResult(
+                        null,
+                        new[] { new CommandError("invalid_target", "The provided line/column does not resolve to a member declaration.") });
+                }
+
+                memberNode = vbMemberNode;
+                targetSpan = ResolveVbTargetSpan(memberNode, mode, includeTrivia);
+                symbol = GetVbMemberSymbol(memberNode, analysis.SemanticModel, cancellationToken);
+                memberName = GetVbMemberName(memberNode, symbol);
+            }
+            else
+            {
+                SyntaxToken anchorToken = analysis.FindAnchorToken(line, column);
+                SyntaxNode? anchorNode = anchorToken.Parent;
+                if (anchorNode is null)
+                {
+                    return new CommandExecutionResult(
+                        null,
+                        new[] { new CommandError("invalid_target", "No syntax node exists at the provided location.") });
+                }
+
+                CSharpSyntax.MemberDeclarationSyntax? csharpMember = anchorNode
+                    .AncestorsAndSelf()
+                    .OfType<CSharpSyntax.MemberDeclarationSyntax>()
+                    .FirstOrDefault(m => m is not CSharpSyntax.BaseNamespaceDeclarationSyntax);
+
+                if (csharpMember is null)
+                {
+                    return new CommandExecutionResult(
+                        null,
+                        new[] { new CommandError("invalid_target", "The provided line/column does not resolve to a member declaration.") });
+                }
+
+                memberNode = csharpMember;
+                SyntaxNode targetNode = ResolveCSharpTargetNode(csharpMember, mode);
+                targetSpan = includeTrivia ? targetNode.FullSpan : targetNode.Span;
+                symbol = analysis.SemanticModel.GetDeclaredSymbol(csharpMember, cancellationToken);
+                memberName = GetCSharpMemberName(csharpMember);
             }
 
-            memberNode = csharpMember;
-            SyntaxNode targetNode = ResolveCSharpTargetNode(csharpMember, mode);
-            targetSpan = includeTrivia ? targetNode.FullSpan : targetNode.Span;
-            symbol = analysis.SemanticModel.GetDeclaredSymbol(csharpMember, cancellationToken);
-            memberName = GetCSharpMemberName(csharpMember);
+            resolvedFilePath = analysis.FilePath;
+            sourceText = analysis.SourceText;
+            workspaceContext = analysis.WorkspaceContext;
+
+            if (hosted is not null &&
+                hosted.OverlayIndex.TryGetDocument(hosted.Workspace, resolvedFilePath, out OverlayDocumentEntry? overlayDoc, cancellationToken) &&
+                overlayDoc is not null)
+            {
+                fileSha256 = overlayDoc.GetTextSha256();
+                textSource = "workspace_overlay_index";
+            }
+            else
+            {
+                fileSha256 = EditFileText.TryComputeFileSha256(resolvedFilePath);
+                textSource = hosted is not null && hosted.Workspace.TryGetTreeByPath(resolvedFilePath, out _)
+                    ? "hot_workspace"
+                    : "disk";
+            }
         }
 
         TextSpan memberSpan = includeTrivia ? memberNode.FullSpan : memberNode.Span;
-        LinePositionSpan memberLineSpan = analysis.SourceText.Lines.GetLinePositionSpan(memberSpan);
-        LinePositionSpan targetLineSpan = analysis.SourceText.Lines.GetLinePositionSpan(targetSpan);
+        LinePositionSpan memberLineSpan = sourceText.Lines.GetLinePositionSpan(memberSpan);
+        LinePositionSpan targetLineSpan = sourceText.Lines.GetLinePositionSpan(targetSpan);
 
         int targetStartLine = targetLineSpan.Start.Line + 1;
         int targetStartColumn = targetLineSpan.Start.Character + 1;
         int targetEndLine = Math.Max(targetStartLine, targetLineSpan.End.Line + 1);
         int targetEndColumn = targetLineSpan.End.Character + 1;
         int snippetStartLine = Math.Max(1, targetStartLine - contextBefore);
-        int snippetEndLine = Math.Min(analysis.SourceText.Lines.Count, targetEndLine + contextAfter);
+        int snippetEndLine = Math.Min(sourceText.Lines.Count, targetEndLine + contextAfter);
         int fullSnippetStartLine = snippetStartLine;
         int fullSnippetEndLine = snippetEndLine;
         int fullSnippetLineCount = Math.Max(0, fullSnippetEndLine - fullSnippetStartLine + 1);
@@ -235,7 +378,7 @@ public sealed class MemberSourceCommand : IAgentCommand
         object? focus = null;
         if (focusRequested &&
             TryResolveFocusWindow(
-                analysis.SourceText,
+                sourceText,
                 targetSpan,
                 focusText!,
                 contextBefore,
@@ -263,7 +406,7 @@ public sealed class MemberSourceCommand : IAgentCommand
             if (fullSnippetLineCount > LargeMissingFocusMemberLineThreshold)
             {
                 missingFocusLargeMemberGuardApplied = true;
-                snippetEndLine = Math.Min(analysis.SourceText.Lines.Count, snippetStartLine + MissingFocusFallbackLineWindow - 1);
+                snippetEndLine = Math.Min(sourceText.Lines.Count, snippetStartLine + MissingFocusFallbackLineWindow - 1);
             }
 
             focus = new
@@ -285,7 +428,7 @@ public sealed class MemberSourceCommand : IAgentCommand
         int sourceCharacterCount = 0;
         if (includeSourceText)
         {
-            source = BuildSnippet(analysis.SourceText, snippetStartLine, snippetEndLine, includeLineNumbers);
+            source = BuildSnippet(sourceText, snippetStartLine, snippetEndLine, includeLineNumbers);
             truncated = source.Length > maxChars;
             if (truncated)
             {
@@ -297,9 +440,12 @@ public sealed class MemberSourceCommand : IAgentCommand
 
         Dictionary<string, object?> data = new()
         {
+            ["text_source"] = textSource,
+            ["file_sha256"] = fileSha256,
             ["query"] = new
             {
-                file_path = analysis.FilePath,
+                symbol = symbolQuery,
+                file_path = resolvedFilePath,
                 line,
                 column,
                 mode = modeRaw,
@@ -315,7 +461,7 @@ public sealed class MemberSourceCommand : IAgentCommand
                 max_chars = maxChars,
                 workspace_path = workspacePath,
                 require_workspace = requireWorkspace,
-                workspace_context = WorkspaceContextPayload.Build(analysis.WorkspaceContext),
+                workspace_context = WorkspaceContextPayload.Build(workspaceContext),
             },
             ["member"] = new
             {
@@ -330,8 +476,8 @@ public sealed class MemberSourceCommand : IAgentCommand
                 source_line_count = Math.Max(0, snippetEndLine - snippetStartLine + 1),
             },
             ["edit_target"] = BuildEditTarget(
-                analysis.SourceText,
-                analysis.FilePath,
+                sourceText,
+                resolvedFilePath,
                 modeRaw,
                 targetSpan,
                 targetStartLine,
@@ -362,15 +508,33 @@ public sealed class MemberSourceCommand : IAgentCommand
                 focusMatched,
                 missingFocusLargeMemberGuardApplied,
                 focusText,
-                analysis.FilePath,
+                resolvedFilePath,
                 memberName,
                 Math.Max(0, snippetEndLine - snippetStartLine + 1),
                 contextBefore,
                 contextAfter),
-            ["edit_workflow"] = BuildEditWorkflow(analysis.FilePath, memberName, mode, targetStartLine, targetEndLine),
+            ["edit_workflow"] = BuildEditWorkflow(resolvedFilePath, memberName, mode, targetStartLine, targetEndLine),
         };
 
         return new CommandExecutionResult(data, Array.Empty<CommandError>());
+    }
+
+    private static HostedWorkspace? TryGetHostedWorkspace(string? workspaceHandle)
+        => !string.IsNullOrWhiteSpace(workspaceHandle) &&
+           WorkspaceHostStoreProvider.Current.TryGet(workspaceHandle, out HostedWorkspace? hosted) &&
+           hosted is not null
+            ? hosted
+            : null;
+
+    private static bool ExistsInHotWorkspace(JsonElement input, string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return false;
+        }
+
+        HostedWorkspace? hosted = TryGetHostedWorkspace(WorkspaceInput.GetOptionalWorkspaceHandle(input));
+        return hosted is not null && hosted.Workspace.TryGetTreeByPath(filePath, out _);
     }
 
     private static object? BuildPayloadGuidance(

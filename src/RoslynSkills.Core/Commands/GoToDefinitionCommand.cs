@@ -2,7 +2,10 @@ using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.FindSymbols;
 using Microsoft.CodeAnalysis.Text;
 using RoslynSkills.Contracts;
+using System.Text;
 using System.Text.Json;
+using CSharpSyntax = Microsoft.CodeAnalysis.CSharp.Syntax;
+using VbSyntax = Microsoft.CodeAnalysis.VisualBasic.Syntax;
 
 namespace RoslynSkills.Core.Commands;
 
@@ -40,7 +43,10 @@ public sealed class GoToDefinitionCommand : IAgentCommand
         WorkspaceInput.ValidateOptionalWorkspaceHandle(input, errors);
         InputParsing.ValidateOptionalBool(input, "require_workspace", errors);
         InputParsing.ValidateOptionalBool(input, "brief", errors);
-        if (!File.Exists(filePath))
+        InputParsing.ValidateOptionalBool(input, "include_body", errors);
+        InputParsing.ValidateOptionalInt(input, "max_body_lines", errors, minValue: 1, maxValue: 1_000);
+        InputParsing.ValidateOptionalBool(input, "include_line_numbers", errors);
+        if (!File.Exists(filePath) && !ExistsInHotWorkspace(input, filePath))
         {
             errors.Add(new CommandError("file_not_found", $"Input file '{filePath}' does not exist."));
         }
@@ -52,9 +58,13 @@ public sealed class GoToDefinitionCommand : IAgentCommand
     {
         bool brief = InputParsing.GetOptionalBool(input, "brief", defaultValue: false);
         int contextLines = InputParsing.GetOptionalInt(input, "context_lines", defaultValue: 1, minValue: 0, maxValue: 20);
+        bool includeBody = InputParsing.GetOptionalBool(input, "include_body", defaultValue: false);
+        int maxBodyLines = InputParsing.GetOptionalInt(input, "max_body_lines", defaultValue: 200, minValue: 1, maxValue: 1_000);
+        bool includeLineNumbers = InputParsing.GetOptionalBool(input, "include_line_numbers", defaultValue: true);
         string? workspacePath = WorkspaceInput.GetOptionalWorkspacePath(input);
         string? workspaceHandle = WorkspaceInput.GetOptionalWorkspaceHandle(input);
         bool requireWorkspace = InputParsing.GetOptionalBool(input, "require_workspace", defaultValue: false);
+        HostedWorkspace? hosted = TryGetHostedWorkspace(workspaceHandle);
 
         string? symbolQuery = SymbolQueryResolution.GetOptionalSymbolQuery(input);
         if (!string.IsNullOrWhiteSpace(symbolQuery))
@@ -64,9 +74,13 @@ public sealed class GoToDefinitionCommand : IAgentCommand
                 symbolQuery,
                 workspacePath,
                 workspaceHandle,
+                hosted,
                 requireWorkspace,
                 brief,
                 contextLines,
+                includeBody,
+                maxBodyLines,
+                includeLineNumbers,
                 cancellationToken).ConfigureAwait(false);
         }
 
@@ -78,7 +92,7 @@ public sealed class GoToDefinitionCommand : IAgentCommand
             return new CommandExecutionResult(null, errors);
         }
 
-        if (!File.Exists(filePath))
+        if (!File.Exists(filePath) && !ExistsInHotWorkspace(input, filePath))
         {
             return new CommandExecutionResult(
                 null,
@@ -146,11 +160,15 @@ public sealed class GoToDefinitionCommand : IAgentCommand
         }
 
         List<ISymbol> targetSymbols = CollectPartialDefinitionSymbols(definitionSymbol);
-        List<DefinitionLocation> definitions = await BuildDefinitionLocationsAsync(
+        (List<DefinitionLocation> definitions, string textSource, string? primaryFileSha256) = await BuildDefinitionLocationsAsync(
                 targetSymbols,
                 solution,
+                hosted,
                 brief,
                 contextLines,
+                includeBody,
+                maxBodyLines,
+                includeLineNumbers,
                 cancellationToken)
             .ConfigureAwait(false);
 
@@ -160,12 +178,16 @@ public sealed class GoToDefinitionCommand : IAgentCommand
         object data = new
         {
             file_path = analysis.FilePath,
+            text_source = textSource,
+            file_sha256 = primaryFileSha256,
             query = new
             {
                 line,
                 column,
                 brief,
                 context_lines = contextLines,
+                include_body = includeBody,
+                max_body_lines = maxBodyLines,
                 workspace_path = workspacePath,
                 require_workspace = requireWorkspace,
                 workspace_context = WorkspaceContextPayload.Build(analysis.WorkspaceContext),
@@ -195,9 +217,13 @@ public sealed class GoToDefinitionCommand : IAgentCommand
         string symbolQuery,
         string? workspacePath,
         string? workspaceHandle,
+        HostedWorkspace? hosted,
         bool requireWorkspace,
         bool brief,
         int contextLines,
+        bool includeBody,
+        int maxBodyLines,
+        bool includeLineNumbers,
         CancellationToken cancellationToken)
     {
         (SymbolQueryResult? resolved, CommandExecutionResult? errorResult) = await SymbolQueryResolution.ResolveAsync(
@@ -237,11 +263,15 @@ public sealed class GoToDefinitionCommand : IAgentCommand
         }
 
         ISymbol primarySymbol = targetSymbols[0];
-        List<DefinitionLocation> definitions = await BuildDefinitionLocationsAsync(
+        (List<DefinitionLocation> definitions, string textSource, string? primaryFileSha256) = await BuildDefinitionLocationsAsync(
                 targetSymbols,
                 solution,
+                hosted,
                 brief,
                 contextLines,
+                includeBody,
+                maxBodyLines,
+                includeLineNumbers,
                 cancellationToken)
             .ConfigureAwait(false);
 
@@ -252,6 +282,8 @@ public sealed class GoToDefinitionCommand : IAgentCommand
         object data = new
         {
             file_path = declarationFilePath ?? workspace.ResolvedWorkspacePath,
+            text_source = textSource,
+            file_sha256 = primaryFileSha256,
             query = new
             {
                 symbol = symbolQuery,
@@ -259,6 +291,8 @@ public sealed class GoToDefinitionCommand : IAgentCommand
                 column = declarationColumn,
                 brief,
                 context_lines = contextLines,
+                include_body = includeBody,
+                max_body_lines = maxBodyLines,
                 workspace_path = workspacePath ?? workspace.ResolvedWorkspacePath,
                 workspace_handle = workspaceHandle,
                 require_workspace = requireWorkspace,
@@ -363,15 +397,22 @@ public sealed class GoToDefinitionCommand : IAgentCommand
         return symbols;
     }
 
-    private static async Task<List<DefinitionLocation>> BuildDefinitionLocationsAsync(
+    private static async Task<(List<DefinitionLocation> Locations, string TextSource, string? PrimaryFileSha256)> BuildDefinitionLocationsAsync(
         IReadOnlyList<ISymbol> symbols,
         Solution? solution,
+        HostedWorkspace? hosted,
         bool brief,
         int contextLines,
+        bool includeBody,
+        int maxBodyLines,
+        bool includeLineNumbers,
         CancellationToken cancellationToken)
     {
         List<DefinitionLocation> sourceLocations = new();
         HashSet<string> seenSource = new(StringComparer.OrdinalIgnoreCase);
+        int overlayHits = 0;
+        int nonOverlayReads = 0;
+        string? primaryFileSha256 = null;
 
         foreach (ISymbol symbol in symbols)
         {
@@ -404,11 +445,69 @@ public sealed class GoToDefinitionCommand : IAgentCommand
                     continue;
                 }
 
+                SyntaxTree sourceTree = location.SourceTree;
+                SourceText? sourceText = null;
+                string? fileSha256 = null;
+                string locTextSource;
+                if (hosted is not null &&
+                    hosted.OverlayIndex.TryGetDocument(hosted.Workspace, fullPath, out OverlayDocumentEntry? overlayEntry, cancellationToken) &&
+                    overlayEntry is not null)
+                {
+                    sourceText = overlayEntry.SourceText;
+                    sourceTree = overlayEntry.SyntaxTree;
+                    fileSha256 = overlayEntry.GetTextSha256();
+                    locTextSource = "workspace_overlay_index";
+                    overlayHits++;
+                }
+                else
+                {
+                    locTextSource = hosted is not null ? "hot_workspace" : "disk";
+                    nonOverlayReads++;
+                }
+
+                primaryFileSha256 ??= fileSha256;
+
                 string? snippet = null;
                 if (!brief)
                 {
-                    SourceText sourceText = await location.SourceTree.GetTextAsync(cancellationToken).ConfigureAwait(false);
+                    sourceText ??= await sourceTree.GetTextAsync(cancellationToken).ConfigureAwait(false);
                     snippet = CommandTextFormatting.BuildSnippet(sourceText, startLine, contextLines);
+                }
+
+                string? bodyText = null;
+                int? bodyStartLine = null;
+                int? bodyEndLine = null;
+                bool? bodyTruncated = null;
+                if (includeBody)
+                {
+                    sourceText ??= await sourceTree.GetTextAsync(cancellationToken).ConfigureAwait(false);
+                    TextSpan declSpan = ResolveDeclarationSpan(symbol, sourceTree, location.SourceSpan, cancellationToken);
+                    LinePositionSpan declLineSpan = sourceText.Lines.GetLinePositionSpan(declSpan);
+                    int bStart = declLineSpan.Start.Line + 1;
+                    int bEnd = Math.Max(bStart, declLineSpan.End.Line + 1);
+                    bool bTruncated = false;
+                    if (bEnd - bStart + 1 > maxBodyLines)
+                    {
+                        bEnd = bStart + maxBodyLines - 1;
+                        bTruncated = true;
+                    }
+
+                    StringBuilder bodySb = new();
+                    for (int ln = bStart; ln <= bEnd; ln++)
+                    {
+                        if (bodySb.Length > 0)
+                        {
+                            bodySb.Append('\n');
+                        }
+
+                        string textLine = sourceText.Lines[ln - 1].ToString();
+                        bodySb.Append(includeLineNumbers ? $"{ln,5}: {textLine}" : textLine);
+                    }
+
+                    bodyText = bodySb.ToString();
+                    bodyStartLine = bStart;
+                    bodyEndLine = bEnd;
+                    bodyTruncated = bTruncated;
                 }
 
                 string? projectName = solution?.GetDocument(location.SourceTree)?.Project.Name;
@@ -426,17 +525,34 @@ public sealed class GoToDefinitionCommand : IAgentCommand
                     assembly_identity: symbol.ContainingAssembly?.Identity.ToString(),
                     metadata_module: symbol.ContainingModule?.Name,
                     metadata_name: GetMetadataName(symbol),
-                    snippet: snippet));
+                    snippet: snippet,
+                    file_sha256: fileSha256,
+                    text_source: locTextSource,
+                    body: bodyText,
+                    body_start_line: bodyStartLine,
+                    body_end_line: bodyEndLine,
+                    body_truncated: bodyTruncated));
             }
         }
 
+        string overallTextSource = overlayHits > 0 && nonOverlayReads == 0
+            ? "workspace_overlay_index"
+            : overlayHits > 0
+                ? "mixed"
+                : hosted is not null
+                    ? "hot_workspace"
+                    : "disk";
+
         if (sourceLocations.Count > 0)
         {
-            return sourceLocations
-                .OrderBy(d => d.file_path, StringComparer.OrdinalIgnoreCase)
-                .ThenBy(d => d.line)
-                .ThenBy(d => d.column)
-                .ToList();
+            return (
+                sourceLocations
+                    .OrderBy(d => d.file_path, StringComparer.OrdinalIgnoreCase)
+                    .ThenBy(d => d.line)
+                    .ThenBy(d => d.column)
+                    .ToList(),
+                overallTextSource,
+                primaryFileSha256);
         }
 
         List<DefinitionLocation> metadataLocations = new();
@@ -478,7 +594,13 @@ public sealed class GoToDefinitionCommand : IAgentCommand
                     assembly_identity: assemblyIdentity,
                     metadata_module: moduleName,
                     metadata_name: metadataName,
-                    snippet: null));
+                    snippet: null,
+                    file_sha256: null,
+                    text_source: null,
+                    body: null,
+                    body_start_line: null,
+                    body_end_line: null,
+                    body_truncated: null));
                 addedForSymbol = true;
             }
 
@@ -502,12 +624,60 @@ public sealed class GoToDefinitionCommand : IAgentCommand
                         assembly_identity: assemblyIdentity,
                         metadata_module: moduleName,
                         metadata_name: metadataName,
-                        snippet: null));
+                        snippet: null,
+                        file_sha256: null,
+                        text_source: null,
+                        body: null,
+                        body_start_line: null,
+                        body_end_line: null,
+                        body_truncated: null));
                 }
             }
         }
 
-        return metadataLocations;
+        return (metadataLocations, overallTextSource, primaryFileSha256);
+    }
+
+    private static TextSpan ResolveDeclarationSpan(
+        ISymbol symbol,
+        SyntaxTree sourceTree,
+        TextSpan fallbackSpan,
+        CancellationToken cancellationToken)
+    {
+        SyntaxReference? matchingRef = symbol.DeclaringSyntaxReferences.FirstOrDefault(r =>
+            r.SyntaxTree == sourceTree ||
+            (!string.IsNullOrWhiteSpace(r.SyntaxTree.FilePath) &&
+             !string.IsNullOrWhiteSpace(sourceTree.FilePath) &&
+             string.Equals(r.SyntaxTree.FilePath, sourceTree.FilePath, StringComparison.OrdinalIgnoreCase)));
+        if (matchingRef is not null)
+        {
+            return matchingRef.GetSyntax(cancellationToken).Span;
+        }
+
+        SyntaxNode root = sourceTree.GetRoot(cancellationToken);
+        SyntaxNode node = root.FindNode(fallbackSpan, getInnermostNodeForTie: true);
+        SyntaxNode? widened = node.AncestorsAndSelf().FirstOrDefault(n =>
+            n is CSharpSyntax.MemberDeclarationSyntax and not CSharpSyntax.BaseNamespaceDeclarationSyntax
+            || n is VbSyntax.MethodBlockBaseSyntax or VbSyntax.PropertyBlockSyntax or VbSyntax.DeclarationStatementSyntax);
+        return widened?.Span ?? fallbackSpan;
+    }
+
+    private static HostedWorkspace? TryGetHostedWorkspace(string? workspaceHandle)
+        => !string.IsNullOrWhiteSpace(workspaceHandle) &&
+           WorkspaceHostStoreProvider.Current.TryGet(workspaceHandle, out HostedWorkspace? hosted) &&
+           hosted is not null
+            ? hosted
+            : null;
+
+    private static bool ExistsInHotWorkspace(JsonElement input, string? filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath))
+        {
+            return false;
+        }
+
+        HostedWorkspace? hosted = TryGetHostedWorkspace(WorkspaceInput.GetOptionalWorkspaceHandle(input));
+        return hosted is not null && hosted.Workspace.TryGetTreeByPath(filePath, out _);
     }
 
     private static string GetMetadataName(ISymbol symbol)
@@ -559,5 +729,11 @@ public sealed class GoToDefinitionCommand : IAgentCommand
         string? assembly_identity,
         string? metadata_module,
         string metadata_name,
-        string? snippet);
+        string? snippet,
+        string? file_sha256,
+        string? text_source,
+        string? body,
+        int? body_start_line,
+        int? body_end_line,
+        bool? body_truncated);
 }

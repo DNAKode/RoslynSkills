@@ -108,7 +108,7 @@ public sealed class Pass4CliAndMcpTests
             {
                 Assert.True(outlineDoc.RootElement.GetProperty("Ok").GetBoolean());
                 Assert.Equal("daemon", outlineDoc.RootElement.GetProperty("Transport").GetProperty("mode").GetString());
-                Assert.Equal("hot_workspace", outlineDoc.RootElement.GetProperty("Data").GetProperty("summary").GetProperty("syntax_source").GetString());
+                Assert.Equal("workspace_overlay_index", outlineDoc.RootElement.GetProperty("Data").GetProperty("summary").GetProperty("syntax_source").GetString());
             }
 
             // roscli-fast also honors --pretty-json even when stdout is redirected.
@@ -152,17 +152,18 @@ public sealed class Pass4CliAndMcpTests
                     Assert.Contains("slim mode", instructions, StringComparison.OrdinalIgnoreCase);
                 }
 
-                // Check tools/list: 12 slim tools (Pass 6 exposes workspace_path on all 11 tools), complete schemas, < 8 KB total.
+                // Check tools/list: 13 slim tools (Pass 9 adds roslyn_member), complete schemas, < 8 KB total.
                 (JsonDocument listResp, int listBytes) = await SendMcpWithSizeAsync(mcp, 2, "tools/list", new { });
                 using (listResp)
                 {
                     JsonElement tools = listResp.RootElement.GetProperty("result").GetProperty("tools");
-                    Assert.Equal(12, tools.GetArrayLength());
+                    Assert.Equal(13, tools.GetArrayLength());
 
                     HashSet<string> expectedNames = new(StringComparer.Ordinal)
                     {
                         "roslyn_search",
                         "roslyn_context",
+                        "roslyn_member",
                         "roslyn_nav_symbol",
                         "roslyn_nav_references",
                         "roslyn_nav_invocations",
@@ -268,7 +269,7 @@ public sealed class Pass4CliAndMcpTests
                 {
                     JsonElement structured = outlineResp.RootElement.GetProperty("result").GetProperty("structuredContent");
                     Assert.True(structured.GetProperty("ok").GetBoolean(), outlineResp.RootElement.GetRawText());
-                    Assert.Equal("hot_workspace", structured.GetProperty("data").GetProperty("summary").GetProperty("syntax_source").GetString());
+                    Assert.Equal("workspace_overlay_index", structured.GetProperty("data").GetProperty("summary").GetProperty("syntax_source").GetString());
                 }
 
                 // 7. roslyn_edit_transaction dry-run

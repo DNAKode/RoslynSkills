@@ -291,6 +291,9 @@ public static class CommandInputSchemaCatalog
         [
             Bool("brief", "Return compact definition locations without source snippets."),
             Int("context_lines", "Number of context lines around each source definition.", min: 0),
+            Bool("include_body", "Include full declaration source body from the hot overlay index (zero disk)."),
+            Int("max_body_lines", "Maximum body lines returned per declaration when include_body is true.", min: 1, max: 1000),
+            Bool("include_line_numbers", "Prefix declaration body lines with 1-based line numbers (default true)."),
         ], WorkspaceScopeParams()));
 
         Register("nav.find_references", Concat(SymbolOrFileAnchorParams(),
@@ -437,7 +440,7 @@ public static class CommandInputSchemaCatalog
             Bool("include_implementations", "Include implementing types/members and overrides (default true)."),
             Bool("include_diagnostics", "Include compiler diagnostics on declaring file (default true)."),
             Bool("include_line_numbers", "Prefix definition source with line numbers (default true)."),
-            Int("max_definition_lines", "Maximum definition source lines returned.", min: 1, max: 500),
+            Int("max_definition_lines", "Maximum definition source lines returned.", min: 1, max: 1000),
             Int("definition_context_before", "Context lines before declaration.", min: 0),
             Int("definition_context_after", "Context lines after declaration.", min: 0),
             Int("max_references", "Maximum references returned.", min: 0, max: 200),
@@ -461,11 +464,8 @@ public static class CommandInputSchemaCatalog
             Str("workspace_handle", "Optional hot workspace handle for cached SyntaxTree lookup."),
         ]);
 
-        Register("ctx.member_source", Concat(
+        Register("ctx.member_source", Concat(SymbolOrFileAnchorParams(),
         [
-            Str("file_path", "Path to a C# or VB source file (.cs/.csx/.vb).", req: true, isPath: true),
-            Int("line", "1-based line number for member anchor.", min: 1),
-            Int("column", "1-based column number for member anchor.", min: 1),
             Str("member_name", "Optional exact member name anchor."),
             Str("mode", "Extraction mode: member or body.", enumValues: ["member", "body"]),
             Bool("brief", "Compact output; omits source text by default."),
@@ -476,7 +476,7 @@ public static class CommandInputSchemaCatalog
             Str("focus_text", "Optional literal text to center the returned source window."),
             Int("context_lines_before", "Additional lines before extracted span.", min: 0),
             Int("context_lines_after", "Additional lines after extracted span.", min: 0),
-            Int("max_chars", "Maximum characters returned for source text.", min: 200),
+            Int("max_chars", "Maximum characters returned for source text.", min: 200, max: 200_000),
         ], WorkspaceScopeParams()));
 
         Register("ctx.symbol_envelope", Concat(FileAnchorParams(required: true),
