@@ -115,8 +115,7 @@ public sealed class MemberSourceCommand : IAgentCommand
         bool brief = InputParsing.GetOptionalBool(input, "brief", defaultValue: false);
         bool includeSourceText = InputParsing.GetOptionalBool(input, "include_source_text", defaultValue: !brief);
         string? focusText = GetOptionalTrimmedString(input, "focus_text");
-        bool includeEditTargetTextDefault = includeSourceText && string.IsNullOrWhiteSpace(focusText);
-        bool includeEditTargetText = InputParsing.GetOptionalBool(input, "include_edit_target_text", defaultValue: includeEditTargetTextDefault);
+        bool includeEditTargetText = InputParsing.GetOptionalBool(input, "include_edit_target_text", defaultValue: false);
         int contextBefore = InputParsing.GetOptionalInt(input, "context_lines_before", defaultValue: 0, minValue: 0, maxValue: 500);
         int contextAfter = InputParsing.GetOptionalInt(input, "context_lines_after", defaultValue: 0, minValue: 0, maxValue: 500);
         int maxChars = InputParsing.GetOptionalInt(input, "max_chars", defaultValue: 32_000, minValue: 200, maxValue: 200_000);
@@ -513,8 +512,12 @@ public sealed class MemberSourceCommand : IAgentCommand
                 Math.Max(0, snippetEndLine - snippetStartLine + 1),
                 contextBefore,
                 contextAfter),
-            ["edit_workflow"] = BuildEditWorkflow(resolvedFilePath, memberName, mode, targetStartLine, targetEndLine),
         };
+
+        if (includeEditTargetText)
+        {
+            data["edit_workflow"] = BuildEditWorkflow(resolvedFilePath, memberName, mode, targetStartLine, targetEndLine);
+        }
 
         return new CommandExecutionResult(data, Array.Empty<CommandError>());
     }

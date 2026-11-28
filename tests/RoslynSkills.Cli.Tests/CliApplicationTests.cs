@@ -962,7 +962,7 @@ public sealed class CliApplicationTests
             StringWriter stderr = new();
 
             int exitCode = await app.RunAsync(
-                new[] { "ctx.member_source", filePath, "3", "22", "body" },
+                new[] { "ctx.member_source", filePath, "3", "22", "body", "--include-edit-target-text", "true" },
                 stdout,
                 stderr,
                 CancellationToken.None);

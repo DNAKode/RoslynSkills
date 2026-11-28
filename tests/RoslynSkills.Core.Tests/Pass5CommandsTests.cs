@@ -869,6 +869,11 @@ public sealed class Pass5CommandsTests
             Assert.False(string.IsNullOrWhiteSpace(sha));
             Assert.Equal("CallBoth", bySymbolData.GetProperty("member").GetProperty("member_name").GetString());
             Assert.Contains("AlphaHelper() + beta.BetaWork()", bySymbolData.GetProperty("source").GetProperty("text").GetString(), StringComparison.Ordinal);
+            Assert.False(bySymbolData.GetProperty("query").GetProperty("include_edit_target_text").GetBoolean());
+            JsonElement exactSpanText = bySymbolData.GetProperty("edit_target").GetProperty("exact_span_text");
+            Assert.True(exactSpanText.GetProperty("omitted").GetBoolean());
+            Assert.False(exactSpanText.TryGetProperty("text", out _));
+            Assert.False(bySymbolData.TryGetProperty("edit_workflow", out _));
 
             CommandExecutionResult byFileRes = await memberCmd.ExecuteAsync(
                 JsonSerializer.SerializeToElement(new

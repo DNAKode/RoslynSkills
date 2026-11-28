@@ -6097,7 +6097,7 @@ Workflow:
                     "mode=member returns the whole declaration; mode=body returns only the body when available.",
                     "For huge members, pass focus_text with context_lines_before/context_lines_after to return a small window around the first literal match while edit_target still describes the anchored target.",
                     "For post-edit closeout anchors, prefer focus_text with include_source_text=false and a tiny context window; this returns line/focus metadata without replaying source text.",
-                    "When focus_text is supplied, include_edit_target_text defaults to false. Set it true only for whole-target replacement, and do not use exact_span_text when truncated=true.",
+                    "include_edit_target_text defaults to false. Set it true only for whole-target replacement, and do not use exact_span_text when truncated=true.",
                     "For replace_span edits, use edit_target.exact_span_text.text as the replacement base and follow edit_target.trivia.new_text_first_line_rule to avoid double indentation.",
                     "When present, preserve edit_target.replace_span_operation.expected_text in the batch operation so concurrent edits fail closed instead of overwriting drifted spans.",
                     "If edit_target.trivia.prefix_edit_rule says the preserved line prefix is wrong, rerun with include_trivia=true before replacing indentation or attributes.",
