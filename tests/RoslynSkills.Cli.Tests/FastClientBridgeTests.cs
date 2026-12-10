@@ -324,6 +324,92 @@ public sealed class FastClientBridgeTests
         }
     }
 
+    [Fact]
+    public async Task McpServer_SlimEditTransaction_ExecutesNamedAnchorMultiOpEdits()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"roslynskills-mcp-named-tx-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            string filePath = Path.Combine(root, "Sample.cs");
+            await File.WriteAllTextAsync(filePath, """
+                using System;
+
+                namespace Demo;
+
+                public static class Sample
+                {
+                    public static string Greet(string name) => "Hi " + name;
+                }
+                """.Replace("\r\n", "\n"));
+
+            string mcpDll = ResolveSiblingDll("RoslynSkills.McpServer");
+            ProcessStartInfo start = new("dotnet")
+            {
+                WorkingDirectory = root,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            start.ArgumentList.Add(mcpDll);
+            start.ArgumentList.Add("--mode");
+            start.ArgumentList.Add("slim");
+            start.Environment["ROSCLI_DAEMON"] = "off";
+
+            using Process mcp = Process.Start(start)!;
+            try
+            {
+                await mcp.StandardInput.WriteLineAsync("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}");
+                await mcp.StandardInput.FlushAsync();
+                Assert.False(string.IsNullOrWhiteSpace(await mcp.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30))));
+
+                await mcp.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new
+                {
+                    jsonrpc = "2.0",
+                    id = 2,
+                    method = "tools/call",
+                    @params = new
+                    {
+                        name = "roslyn_edit_transaction",
+                        arguments = new
+                        {
+                            file_path = filePath,
+                            abort_on_new_errors = true,
+                            operations = new object[]
+                            {
+                                new { kind = "add_using", @namespace = "System.Text" },
+                                new { kind = "replace_member", member_name = "Greet", mode = "body", new_text = "=> new StringBuilder(\"Hello \").Append(name).ToString();" },
+                                new { kind = "add_member", type_name = "Sample", after_member = "Greet", member_declaration = "public static string Shout(string name) => Greet(name).ToUpperInvariant();" },
+                            },
+                        },
+                    },
+                }));
+                await mcp.StandardInput.FlushAsync();
+                string? callLine = await mcp.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(60));
+                Assert.False(string.IsNullOrWhiteSpace(callLine));
+                using JsonDocument doc = JsonDocument.Parse(callLine!);
+                JsonElement structured = doc.RootElement.GetProperty("result").GetProperty("structuredContent");
+                Assert.True(structured.GetProperty("ok").GetBoolean(), callLine);
+                Assert.Equal(3, structured.GetProperty("data").GetProperty("succeeded_operations").GetInt32());
+
+                string updated = await File.ReadAllTextAsync(filePath);
+                Assert.Contains("using System.Text;", updated);
+                Assert.Contains("new StringBuilder(\"Hello \")", updated);
+                Assert.Contains("public static string Shout(string name)", updated);
+            }
+            finally
+            {
+                try { if (!mcp.HasExited) mcp.Kill(entireProcessTree: true); } catch { }
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
     private static string ResolveSiblingDll(string projectName)
     {
         string sibling = Path.Combine(AppContext.BaseDirectory, $"{projectName}.dll");

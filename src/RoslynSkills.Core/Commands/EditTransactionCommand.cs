@@ -12,7 +12,7 @@ public sealed class EditTransactionCommand : IAgentCommand
 
     public CommandDescriptor Descriptor { get; } = new(
         Id: "edit.transaction",
-        Summary: "Apply a multi-file atomic edit transaction (replace_text, insert_text, replace_span, set_content) on the hot workspace with solution diagnostics and optional dry-run.",
+        Summary: "Apply a multi-file atomic edit transaction supporting named-anchor Roslyn ops (add_using, remove_using, add_member, replace_member, remove_member, replace_in_member) and exact text/span ops (replace_text, insert_text, replace_span, set_content) with solution diagnostics, optional format, and optional dry-run.",
         InputSchemaVersion: "1.0",
         OutputSchemaVersion: "1.0",
         MutatesState: true,
@@ -60,6 +60,7 @@ public sealed class EditTransactionCommand : IAgentCommand
         InputParsing.ValidateOptionalBool(input, "continue_on_error", errors);
         InputParsing.ValidateOptionalBool(input, "include_diagnostics", errors);
         InputParsing.ValidateOptionalBool(input, "abort_on_new_errors", errors);
+        InputParsing.ValidateOptionalBool(input, "format", errors);
         InputParsing.ValidateOptionalInt(input, "max_diagnostics", errors, minValue: 1, maxValue: 5_000);
         ValidateOptionalHashProperty(input, "expected_sha256", "Top-level", errors);
         ValidateOptionalHashProperty(input, "expected_content_hash", "Top-level", errors);
@@ -83,6 +84,7 @@ public sealed class EditTransactionCommand : IAgentCommand
         bool continueOnError = InputParsing.GetOptionalBool(input, "continue_on_error", defaultValue: false);
         bool includeDiagnostics = InputParsing.GetOptionalBool(input, "include_diagnostics", defaultValue: true);
         bool abortOnNewErrors = InputParsing.GetOptionalBool(input, "abort_on_new_errors", defaultValue: false);
+        bool format = InputParsing.GetOptionalBool(input, "format", defaultValue: false);
         int maxDiagnostics = InputParsing.GetOptionalInt(input, "max_diagnostics", defaultValue: 200, minValue: 1, maxValue: 5_000);
         string? workspacePath = WorkspaceInput.GetOptionalWorkspacePath(input);
         string? workspaceHandle = WorkspaceInput.GetOptionalWorkspaceHandle(input);
@@ -176,6 +178,42 @@ public sealed class EditTransactionCommand : IAgentCommand
         List<TransactionFileState> orderedStates = fileStates.Values
             .OrderBy(v => v.FilePath, StringComparer.OrdinalIgnoreCase)
             .ToList();
+
+        if (format && (!atomic || operationErrors.Count == 0))
+        {
+            foreach (TransactionFileState state in orderedStates)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                string extension = Path.GetExtension(state.FilePath);
+                if (!extension.Equals(".cs", StringComparison.OrdinalIgnoreCase) &&
+                    !extension.Equals(".csx", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string originalText = state.Original.ToString();
+                string currentText = state.Current.ToString();
+                if (string.Equals(originalText, currentText, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                int[] changedLines = ComputeChangedLines(state.Original, state.Current);
+                IReadOnlyList<TextSpan>? formatSpans = BuildContiguousLineSpans(state.Current, changedLines);
+                string formattedText = await FormatDocumentCommand.FormatSourceTextAsync(
+                        state.FilePath,
+                        currentText,
+                        state.Snapshot.LineEnding,
+                        formatSpans,
+                        existingDocument: null,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                if (!string.Equals(formattedText, currentText, StringComparison.Ordinal))
+                {
+                    state.Current = SourceText.From(formattedText, state.Snapshot.Encoding);
+                }
+            }
+        }
         List<object> fileSummaries = new(capacity: orderedStates.Count);
         List<string> writtenPaths = new();
         int changedFileCount = 0;
@@ -392,6 +430,7 @@ public sealed class EditTransactionCommand : IAgentCommand
             apply_changes = apply,
             atomic,
             continue_on_error = continueOnError,
+            format,
             abort_on_new_errors = abortOnNewErrors,
             aborted_due_to_new_errors = abortedDueToNewErrors,
             errors_before_edit = errorsBeforeEdit,
@@ -484,9 +523,17 @@ public sealed class EditTransactionCommand : IAgentCommand
                 break;
 
             default:
-                errors.Add(new CommandError(
-                    "invalid_input",
-                    $"Operation at index {index} has unsupported operation '{operationKind}'. Supported values: replace_text, insert_text, replace_span, set_content."));
+                if (SyntaxAnchoredTransactionOps.IsSupportedKind(operationKind))
+                {
+                    SyntaxAnchoredTransactionOps.ValidateOperation(operationKind, operationElement, index, errors);
+                }
+                else
+                {
+                    errors.Add(new CommandError(
+                        "invalid_input",
+                        $"Operation at index {index} has unsupported operation '{operationKind}'. Supported values: add_using, remove_using, add_member, replace_member, remove_member, replace_in_member, replace_text, insert_text, replace_span, set_content."));
+                }
+
                 break;
         }
     }
@@ -577,6 +624,11 @@ public sealed class EditTransactionCommand : IAgentCommand
                 hashError);
         }
 
+        if (SyntaxAnchoredTransactionOps.IsSupportedKind(operationKind))
+        {
+            return ApplySyntaxAnchoredOperation(operationKind, operationElement, index, state, cancellationToken);
+        }
+
         return operationKind switch
         {
             "set_content" => ApplySetContent(operationElement, index, state),
@@ -587,6 +639,55 @@ public sealed class EditTransactionCommand : IAgentCommand
                 BuildOperationData(index, operationKind, state.FilePath, changed: false, changedLines: Array.Empty<int>(), error: new CommandError("invalid_input", $"Unsupported operation '{operationKind}'.")),
                 new CommandError("invalid_input", $"Unsupported operation '{operationKind}'.")),
         };
+    }
+
+    private static OperationOutcome ApplySyntaxAnchoredOperation(
+        string operationKind,
+        JsonElement operationElement,
+        int index,
+        TransactionFileState state,
+        CancellationToken cancellationToken)
+    {
+        SourceText before = state.Current;
+        SyntaxOpResult result = SyntaxAnchoredTransactionOps.Apply(
+            operationKind,
+            operationElement,
+            index,
+            state.FilePath,
+            before,
+            state.Snapshot,
+            cancellationToken);
+
+        if (result.Error is not null)
+        {
+            return OperationOutcome.Failed(
+                BuildOperationData(
+                    index,
+                    operationKind,
+                    state.FilePath,
+                    changed: false,
+                    changedLines: Array.Empty<int>(),
+                    error: result.Error,
+                    matchCount: result.MatchCount,
+                    typeName: result.TypeName,
+                    memberName: result.MemberName,
+                    targetNamespace: result.TargetNamespace),
+                result.Error);
+        }
+
+        int[] changedLines = result.Changed ? ComputeChangedLines(before, result.UpdatedText) : Array.Empty<int>();
+        state.Current = result.UpdatedText;
+        return OperationOutcome.Succeeded(BuildOperationData(
+            index,
+            operationKind,
+            state.FilePath,
+            result.Changed,
+            changedLines,
+            error: null,
+            matchCount: result.MatchCount,
+            typeName: result.TypeName,
+            memberName: result.MemberName,
+            targetNamespace: result.TargetNamespace));
     }
 
     private static OperationOutcome ApplySetContent(
@@ -958,6 +1059,44 @@ public sealed class EditTransactionCommand : IAgentCommand
     private static int[] ComputeChangedLines(SourceText before, SourceText after)
         => SolutionEditSupport.ComputeChangedLines(before, after);
 
+    private static IReadOnlyList<TextSpan>? BuildContiguousLineSpans(SourceText text, int[] changedLines)
+    {
+        if (changedLines.Length == 0 || text.Lines.Count == 0)
+        {
+            return null;
+        }
+
+        List<TextSpan> spans = new();
+        int rangeStartLine = -1;
+        int rangeEndLine = -1;
+        foreach (int oneBasedLine in changedLines.OrderBy(l => l))
+        {
+            int zeroBased = Math.Clamp(oneBasedLine - 1, 0, text.Lines.Count - 1);
+            if (rangeStartLine < 0)
+            {
+                rangeStartLine = zeroBased;
+                rangeEndLine = zeroBased;
+            }
+            else if (zeroBased <= rangeEndLine + 1)
+            {
+                rangeEndLine = zeroBased;
+            }
+            else
+            {
+                spans.Add(TextSpan.FromBounds(text.Lines[rangeStartLine].Start, text.Lines[rangeEndLine].EndIncludingLineBreak));
+                rangeStartLine = zeroBased;
+                rangeEndLine = zeroBased;
+            }
+        }
+
+        if (rangeStartLine >= 0)
+        {
+            spans.Add(TextSpan.FromBounds(text.Lines[rangeStartLine].Start, text.Lines[rangeEndLine].EndIncludingLineBreak));
+        }
+
+        return spans.Count > 0 ? spans : null;
+    }
+
     private static object BuildOperationData(
         int index,
         string kind,
@@ -966,7 +1105,10 @@ public sealed class EditTransactionCommand : IAgentCommand
         int[] changedLines,
         CommandError? error,
         int? matchCount = null,
-        string? position = null)
+        string? position = null,
+        string? typeName = null,
+        string? memberName = null,
+        string? targetNamespace = null)
         => new
         {
             index,
@@ -974,6 +1116,9 @@ public sealed class EditTransactionCommand : IAgentCommand
             kind,
             file_path = filePath,
             position,
+            type_name = typeName,
+            member_name = memberName,
+            @namespace = targetNamespace,
             ok = error is null,
             match_count = matchCount,
             changed,
@@ -1050,6 +1195,25 @@ public sealed class EditTransactionCommand : IAgentCommand
                         : "Use replace_span with expected_text from an untruncated ctx.member_source edit_target.",
                     "Refresh the hot workspace if a prior edit succeeded in this file.",
                 },
+            };
+        }
+
+        if (string.Equals(error.Code, "member_name_ambiguous", StringComparison.Ordinal))
+        {
+            return new
+            {
+                problem = "member name matched multiple declarations or overloads",
+                preferred_next_step = "Disambiguate with type_name, parameter_types (e.g. [\"string[]\"]), or 0-based overload_index from the candidate list in the error message.",
+            };
+        }
+
+        if (string.Equals(error.Code, "member_not_found", StringComparison.Ordinal) ||
+            string.Equals(error.Code, "target_type_not_found", StringComparison.Ordinal))
+        {
+            return new
+            {
+                problem = "named type or member was not found in the file",
+                preferred_next_step = "Inspect declarations with ctx.file_outline before retrying, or verify type_name / member_name spelling.",
             };
         }
 

@@ -795,15 +795,27 @@ public static class CommandInputSchemaCatalog
 
         CommandParameterDescriptor[] txOpProps =
         [
-            Str("kind", "Operation kind: replace_text, insert_text, replace_span, set_content.", req: true, enumValues: ["replace_text", "insert_text", "replace_span", "set_content"], aliases: ["operation", "type"]),
+            Str("kind", "Operation kind: add_using, remove_using, add_member, replace_member, remove_member, replace_in_member, replace_text, insert_text, replace_span, set_content.", req: true, enumValues: ["add_using", "remove_using", "add_member", "replace_member", "remove_member", "replace_in_member", "replace_text", "insert_text", "replace_span", "set_content"], aliases: ["operation", "type"]),
             Str("file_path", "Target file path (overrides top-level file_path).", isPath: true),
             Str("expected_sha256", "Optional expected SHA-256 hex digest precondition for the file before editing.", aliases: ["expected_content_hash"]),
-            Str("old_text", "Exact text to match (replace_text)."),
-            Str("new_text", "Replacement text (replace_text, replace_span)."),
+            Str("namespace", "Target namespace or directive (add_using, remove_using).", aliases: ["using", "using_directive"]),
+            Bool("static", "Emit 'using static' directive (add_using)."),
+            Bool("global", "Emit 'global using' directive (add_using)."),
+            Str("alias", "Optional using alias name (add_using)."),
+            Str("type_name", "Target or enclosing type name, simple or nested Outer.Inner (add_member, replace_member, remove_member, replace_in_member)."),
+            Str("member_name", "Target member name, simple or Type.Member (replace_member, remove_member, replace_in_member).", aliases: ["symbol", "member"]),
+            StrArr("parameter_types", "Optional parameter type list to disambiguate overloaded members."),
+            Int("overload_index", "Optional 0-based overload index to disambiguate overloaded members.", min: 0),
+            Str("after_member", "Insert new member immediately after this named member (add_member)."),
+            Str("before_member", "Insert new member immediately before this named member (add_member)."),
+            Str("mode", "Target member span mode: member or body (replace_member, replace_in_member).", enumValues: ["member", "body"]),
+            Str("member_declaration", "C# member declaration code (add_member, replace_member).", aliases: ["declaration", "code"]),
+            Str("old_text", "Exact text to match (replace_text, replace_in_member)."),
+            Str("new_text", "Replacement text (replace_text, replace_span, replace_member, replace_in_member, add_member).", aliases: ["new_body"]),
             Str("expected_text", "Expected span content guard (replace_span)."),
             Str("anchor_text", "Exact anchor text (insert_text)."),
             Str("insert_text", "Text to insert (insert_text)."),
-            Str("position", "Insert position: before or after (insert_text).", enumValues: ["before", "after"]),
+            Str("position", "Insert position: before/after (insert_text) or start/end/before/after (add_member).", enumValues: ["before", "after", "start", "end"]),
             Int("start_line", "1-based start line (replace_span).", min: 1),
             Int("start_column", "1-based start column (replace_span).", min: 1),
             Int("end_line", "1-based end line (replace_span).", min: 1),
@@ -812,7 +824,7 @@ public static class CommandInputSchemaCatalog
             Int("span_length", "Character span length (replace_span).", min: 0),
             Int("span_end", "0-based exclusive character span end (replace_span).", min: 0),
             Str("new_content", "Full replacement file content (set_content)."),
-            Bool("replace_all", "Replace all occurrences (replace_text)."),
+            Bool("replace_all", "Replace all occurrences (replace_text, replace_in_member)."),
         ];
 
         CommandParameterDescriptor[] txParams = Concat(
@@ -824,6 +836,7 @@ public static class CommandInputSchemaCatalog
             Bool("apply", "When false, validate and diagnose in memory without writing disk files (default true)."),
             Bool("atomic", "When true (default), write zero files if any operation or precondition fails."),
             Bool("continue_on_error", "Continue validating later operations after an error."),
+            Bool("format", "When true, format changed line spans of modified C# files via Roslyn Formatter before writing (default false)."),
             Bool("abort_on_new_errors", "When true, abort without writing if post-edit compiler errors increase."),
             Bool("include_diagnostics", "Evaluate post-edit solution diagnostics (default true)."),
             Int("max_diagnostics", "Maximum post-edit diagnostics returned.", min: 1),
