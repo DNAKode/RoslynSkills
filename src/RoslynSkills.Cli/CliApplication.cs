@@ -224,6 +224,8 @@ public sealed class CliApplication
     private async Task<int> HandleVersionAsync(TextWriter stdout)
     {
         (string version, string informationalVersion) = GetCliVersions();
+        string? clientVersion = Environment.GetEnvironmentVariable("ROSCLI_CLIENT_VERSION");
+        clientVersion = string.IsNullOrWhiteSpace(clientVersion) ? null : clientVersion.Trim();
         await WriteEnvelopeAsync(
             stdout,
             new CommandEnvelope(
@@ -234,6 +236,8 @@ public sealed class CliApplication
                 {
                     cli_version = version,
                     informational_version = informationalVersion,
+                    engine_version = informationalVersion,
+                    client_version = clientVersion,
                     tool_command = "roscli",
                 },
                 Errors: Array.Empty<CommandError>(),
@@ -3990,6 +3994,74 @@ Workflow:
                 }
                 break;
 
+            case "edit.apply_refactoring":
+                if (positionalArgs.Length > 3)
+                {
+                    error = ErrorEnvelope(
+                        commandId: "cli",
+                        code: "invalid_args",
+                        message: BuildUsageMessage(commandId, "edit.apply_refactoring [file-path] [line] [column] [--symbol Type.Member] [--selection-text <text>] [--refactoring-title <title>] [--apply true|false]"));
+                    return false;
+                }
+
+                if (positionalArgs.Length >= 1 && !string.IsNullOrWhiteSpace(positionalArgs[0]))
+                {
+                    input["file_path"] = NormalizeCliPathValue(positionalArgs[0]);
+                }
+
+                if (positionalArgs.Length >= 2)
+                {
+                    if (!int.TryParse(positionalArgs[1], out int refLine) || refLine <= 0)
+                    {
+                        error = ErrorEnvelope(
+                            commandId: "cli",
+                            code: "invalid_args",
+                            message: BuildUsageMessage(commandId, "edit.apply_refactoring [file-path] [line] [column] [--symbol Type.Member] [--selection-text <text>] [--refactoring-title <title>] [--apply true|false]"));
+                        return false;
+                    }
+
+                    input["line"] = refLine;
+                }
+
+                if (positionalArgs.Length == 3)
+                {
+                    if (!int.TryParse(positionalArgs[2], out int refCol) || refCol <= 0)
+                    {
+                        error = ErrorEnvelope(
+                            commandId: "cli",
+                            code: "invalid_args",
+                            message: BuildUsageMessage(commandId, "edit.apply_refactoring [file-path] [line] [column] [--symbol Type.Member] [--selection-text <text>] [--refactoring-title <title>] [--apply true|false]"));
+                        return false;
+                    }
+
+                    input["column"] = refCol;
+                }
+                break;
+
+            case "edit.format_document":
+                if (positionalArgs.Length > 1)
+                {
+                    error = ErrorEnvelope(
+                        commandId: "cli",
+                        code: "invalid_args",
+                        message: BuildUsageMessage(commandId, "edit.format_document [file-path-or-dir] [--start-line n] [--end-line n] [--member-name name] [--organize-usings true] [--apply true|false]"));
+                    return false;
+                }
+
+                if (positionalArgs.Length == 1 && !string.IsNullOrWhiteSpace(positionalArgs[0]))
+                {
+                    string targetPath = NormalizeCliPathValue(positionalArgs[0]);
+                    if (Directory.Exists(targetPath))
+                    {
+                        input["directory_path"] = targetPath;
+                    }
+                    else
+                    {
+                        input["file_path"] = targetPath;
+                    }
+                }
+                break;
+
             case "edit.claim":
                 if (positionalArgs.Length < 1 || string.IsNullOrWhiteSpace(positionalArgs[0]))
                 {
@@ -4220,6 +4292,8 @@ Workflow:
             "edit.replace_in_member" => true,
             "edit.insert_text" => true,
             "edit.apply_code_fix" => true,
+            "edit.apply_refactoring" => true,
+            "edit.format_document" => true,
             "edit.claim" => true,
             "session.open" => true,
             "session.get_diagnostics" => true,

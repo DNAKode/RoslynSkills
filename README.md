@@ -4,42 +4,207 @@
 
 # RoslynSkills
 
-`roscli` is a Roslyn-native CLI for coding agents working on C#/.NET repositories.
+RoslynSkills gives coding agents compiler-grade semantic navigation, zero-disk overlay search and reads, structured edits, and fast workspace diagnostics for C#/.NET (and VB.NET) repositories.
 
-It is designed to replace fragile text-only edits with semantic symbol targeting, structured edits, and workspace-aware diagnostics.
+It is built around a shared persistent **`WorkspaceHost`** daemon and live in-memory **`WorkspaceOverlayIndex`**, exposed through two first-class frontends:
 
-## Why Roscli
+- **`RoslynSkills.McpServer` (`--mode slim`)** — a 13-tool stdio MCP server (`< 8 KB` schema footprint, `4.8–15.6 ms` warm calls, auto-binding, multi-worktree aware) for MCP-native coding agents.
+- **`roscli`** — a single CLI command backed by a NativeAOT front door (`~54–71 ms` warm calls, `0` per-turn schema tax) that falls back transparently to the internal managed CLI engine (`engine/RoslynSkills.Cli.dll`) when cold or for lifecycle/help/stdin verbs — for shell-driven agents, scripts, CI, and daemon lifecycle control.
+
+## Current Status
+
+- **Runtime & Roslyn stack:** targets `net10.0` with Roslyn `5.12.0`, MSBuild `18.12.2`, and `Microsoft.Build.Locator` `1.11.2`; loads and analyzes both **.NET 10** and **.NET 11** workspaces (including `.slnx`, multi-TFM projects, and source generators).
+- **Latest milestone (Passes 4–9+ on `main`, `396/396` Release tests passing):**
+  - Persistent **`WorkspaceHost`** daemon (named pipes on Windows / Unix domain sockets on Linux & macOS) with `FileSystemWatcher` barrier freshness (`~1.5–2.3 ms` pre-call freshness without full-tree `stat()` sweeps).
+  - Live in-memory **`WorkspaceOverlayIndex`** (trigram/token inverted index + Roslyn `SourceText.Lines` offset table) powering zero-disk `ctx.search_text` with AST `syntax_filter`, `ctx.member_source`, `ctx.read_window`, `ctx.file_outline`, `nav.go_to_definition --include-body`, and 1-call `ctx.symbol_context` mindspace.
+  - **13-tool slim MCP server** (`--mode slim`, `< 8 KB` `tools/list`, inline parameter cheat-sheet in `InitializeResult.instructions`, direct persistent pipe to `WorkspaceHost`, full JSON `CommandEnvelope` in `content[0].text` + `structuredContent`, and `workspace_path` multi-worktree routing across all 12 dedicated tools).
+  - **Unified descriptor-driven schema catalog** (`CommandInputSchemaCatalog`) backing all `63` core registry commands (`72` discoverable CLI commands total with lifecycle/onboarding verbs), `--symbol` / `--symbols` targeting across `nav.*` and `edit.*`, built-in Roslyn refactorings (`edit.apply_refactoring`), `.editorconfig`-aware formatting (`edit.format_document` + opt-in `--format true`), atomic SHA-256 crash-safe `edit.transaction` / `edit.batch_exact` (with opt-in `abort_on_new_errors`), and fail-closed MCP `--read-only` mode.
+  - **Unified `roscli` + shared `engine/` layout:** `RoslynSkills.FastClient` compiles to native `bin/roscli(.exe)` (`~2.15 MB`) and resolves the internal managed runtime (`engine/RoslynSkills.Cli.dll`, shared with `RoslynSkills.McpServer.dll` and `RoslynSkills.WorkspaceHost.dll` with zero duplicate Roslyn copies) automatically when cold or for lifecycle/help/stdin verbs. `roscli --version` reports both `client_version` and `engine_version`, and `RoslynSkills.McpServer --version` reports the server version.
+
+Key documentation:
+
+- Canonical pit-of-success guide: [docs/PIT_OF_SUCCESS.md](docs/PIT_OF_SUCCESS.md)
+- Architecture overview: [docs/architecture.md](docs/architecture.md)
+- Empirical harness & benchmark study (NativeAOT `roscli` + `WorkspaceHost` + `McpServer --mode slim` vs. LSP vs. `rg` on 33-project `CalcDb.slnx`): [docs/ROSLYN_HARNESS_INTEGRATION_REPORT.md](docs/ROSLYN_HARNESS_INTEGRATION_REPORT.md)
+
+## Why RoslynSkills
 
 Text-first workflows are fast at first, then degrade on:
 
-- ambiguous symbols and overloads
+- ambiguous symbols, overloads, and interface-dispatched callers
 - cross-file or signature-sensitive refactors
-- diagnostics that only make sense in project/solution context
+- diagnostics that only make sense in full project/solution context
 
-`roscli` focuses directly on those failure modes:
+RoslynSkills targets those failure modes directly:
 
-- semantic navigation (`nav.*`)
-- structured edits (`edit.*`)
-- diagnostics/repair loops (`diag.*`, `repair.*`)
-- low-churn calls for agents (`--brief true`, `--symbol Type.Member`, `query.batch`, `nav.find_symbol_batch`)
+- **1-call symbol mindspace & zero-disk reads:** `ctx.symbol_context`, `ctx.member_source`, `ctx.read_window`, `ctx.file_outline`, and AST-filtered `ctx.search_text`
+- **solution-wide semantic navigation:** `nav.*` with `--symbol Type.Member`, multi-symbol `--symbols` batches, and interface-aware `nav.call_hierarchy`
+- **structured, guarded edits:** `edit.rename_symbol`, `edit.change_signature`, MEF `edit.apply_code_fix`, and atomic SHA-256 `edit.transaction`
+- **fast scoped diagnostics:** `diag.get_workspace_snapshot --directory-path` (`~104–240 ms` warm before full `dotnet build`/`test`)
 
-Canonical pit-of-success guide: [docs/PIT_OF_SUCCESS.md](docs/PIT_OF_SUCCESS.md)  
-Empirical harness & benchmark study (`0.1.6-preview.31`–`0.1.6-preview.33`): [docs/ROSLYN_HARNESS_INTEGRATION_REPORT.md](docs/ROSLYN_HARNESS_INTEGRATION_REPORT.md) (NativeAOT `roscli.exe` + `WorkspaceHost` overlay index & mindspace + `RoslynSkills.McpServer --mode slim` vs. LSP vs. `rg` on the 33-project `CalcDb.slnx` codebase)
+## MCP Server vs. `roscli`: Roles & When to Use Each
 
-## Start in 5 Minutes
+Both frontends share the **exact same per-repo/worktree `WorkspaceHost` daemon** and emit the **same flat JSON `CommandEnvelope`**. Warming a solution from either side makes it immediately warm for the other.
 
-Prerequisites:
+| Dimension | `RoslynSkills.McpServer` (`--mode slim`) | `roscli` (Single CLI Command) |
+|---|---|---|
+| **Primary role** | **Interactive semantic tool surface for MCP-native coding agents** (Claude Code, Codex, Antigravity, Cursor, VS Code, Gemini CLI). | **Shell-driven agents, scripts, CI, daemon lifecycle management, and zero-schema-tax loops.** |
+| **Warm latency (`CalcDb.slnx`)** | **`4.8–15.6 ms`** (persistent pipe to `WorkspaceHost`, zero process spawn per call). | **`~54–71 ms`** via NativeAOT `roscli` (`~365–465 ms` when running managed `engine/RoslynSkills.Cli.dll` directly). |
+| **Context / schema cost** | **`< 8 KB` (`~1.7K` tokens)** across **13** focused tools + inline cheat-sheet in `InitializeResult.instructions` (`--mode full` is `~90.5 KB` / 61 tools). | **`0` per-turn schema tax**; on-demand discovery via `roscli llmstxt` or `roscli describe-command <id>`. |
+| **Workspace binding** | **Auto-binds** a warm `WorkspaceHost` daemon on the first workspace-scoped call; supports multiple git worktrees from one server process via `workspace_path`. | Explicit bind with `roscli workspace.use <slnx> --require-solution true` (or foreground `roscli daemon.run`), plus `ROSCLI_DAEMON=required` fail-closed mode. |
+| **Command coverage** | **12 dedicated high-leverage tools** + **`roslyn_run`** escape hatch to all `63` registry commands (`edit.apply_refactoring`, `edit.format_document`, `workspace.*`, `daemon.list`, `daemon.stop`). Supports `--read-only` fail-closed mode. | All **`72`** commands (`63` core registry + `9` CLI lifecycle/onboarding verbs: `daemon.run/start/stop/restart/list/prune`, `agent-begin`, `csharp-start`, `text.measure`). |
+| **Ergonomics** | Native typed JSON arguments (no PowerShell/Bash quoting issues); full JSON `CommandEnvelope` in `content[0].text` and `structuredContent`. | Composable in shell pipelines, scripts, and benchmark harnesses; compact JSON on redirected stdout. |
 
-- .NET 10 SDK (or .NET 11 SDK; targets `net10.0` with Roslyn 5.12 and MSBuild 18.12)
-- a restored C#/.NET repository (`dotnet restore` first in a fresh checkout or worktree)
+**Practical rule of thumb:**
 
-Install:
+- Use **`RoslynSkills.McpServer --mode slim`** as your default inside MCP-capable editors/agents — you get the lowest latency (`~5–15 ms`), automatic daemon binding, clean typed JSON inputs, and multi-worktree routing without shell escaping.
+- Use **`roscli`** when your agent/runner is shell-only, when you want `0` per-turn MCP schema overhead paired with a compact skill (`roslynskills-tight`), or when managing host daemons explicitly (`roscli daemon.run`, `daemon.list`, `daemon.prune`, `workspace.use --wait-warmup true`).
+- Keep built-in `rg` / `read_file` for non-C# files (`.md`, `.json`, `.csproj`, `.slnx`) and `dotnet build` / `dotnet test` as the final build/behavior gate.
+
+---
+
+## Installing & Configuring the MCP Server
+
+### Prerequisites
+
+- **.NET 10 SDK** (or **.NET 11 SDK**) installed on PATH.
+- A restored C#/.NET repository (`dotnet restore <solution.sln|.slnx>` in fresh checkouts/worktrees; `WorkspaceHost` also auto-restores missing assets by default unless `ROSLYNSKILLS_AUTO_RESTORE=false`).
+
+### Step 1: Install the MCP Server & `roscli` (Unified Layout)
+
+The recommended install puts **one `bin/` directory on `PATH`** (`roscli` + `roslyn-mcp`) backed by a single shared **`engine/`** directory (`RoslynSkills.McpServer.dll`, `RoslynSkills.Cli.dll`, `RoslynSkills.WorkspaceHost.dll` — one copy of Roslyn/MSBuild, no separate `roscli-slow` command):
+
+```text
+<install-root>/                  # %LOCALAPPDATA%\RoslynSkills  or  ~/.local/share/RoslynSkills
+  bin/                           # add only this folder to PATH
+    roscli(.exe)                 # NativeAOT front door (~55 ms warm)
+    roslyn-mcp(.cmd)             # thin wrapper -> dotnet ../engine/RoslynSkills.McpServer.dll --mode slim
+  engine/                        # internal managed runtime (McpServer + Cli + WorkspaceHost)
+```
+
+#### Option A: One-command local install from source (recommended — includes latest Pass 6–9 slim mode & `roslyn_member`)
+
+```powershell
+git clone https://github.com/DNAKode/RoslynSkills.git
+cd RoslynSkills
+pwsh -File scripts/Install-Local.ps1
+```
+
+*(Pass `-SkipNativeAot` if you don't have the NativeAOT C++ toolchain installed, or `-InstallRoot <dir>` for a custom directory. Or publish the MCP engine alone with `dotnet publish src/RoslynSkills.McpServer -c Release -o <dir>/engine`.)*
+
+#### Option B: Download a GitHub Release bundle
+
+Download and unzip `roslynskills-bundle-<version>.zip` from [GitHub Releases](https://github.com/DNAKode/RoslynSkills/releases). The bundle contains:
+
+- `<unzipped>/engine/RoslynSkills.McpServer.dll` (and `RoslynSkills.Cli.dll` + `RoslynSkills.WorkspaceHost.dll`)
+- `<unzipped>/bin/roslyn-mcp` (Linux/macOS) and `<unzipped>/bin/roslyn-mcp.cmd` (Windows) — defaults to `--mode slim` when invoked with no arguments.
+
+*(Note: published preview bundles may lag `main`; use Option A if you want the latest 13-tool slim mode, `roslyn_member`, and Pass 6 multi-worktree routing.)*
+
+#### Option C: Run directly from source (dev/testing only)
+
+You can point an MCP client at `dotnet run --project <repo>/src/RoslynSkills.McpServer -- --mode slim`, but Option A avoids per-startup MSBuild checks.
+
+### Step 2: Register the MCP Server in Your Agent / Client
+
+Always pass **`--mode slim`** (or set `ROSLYNSKILLS_MCP_MODE=slim`) unless a client specifically needs all `61` tools expanded upfront (`--mode full`, `~90.5 KB`).
+
+#### Claude Code (CLI)
+
+```powershell
+# Windows (after scripts/Install-Local.ps1)
+claude mcp add --transport stdio roslynskills -- dotnet "$env:LOCALAPPDATA\RoslynSkills\engine\RoslynSkills.McpServer.dll" --mode slim
+```
+
+```bash
+# Linux / macOS (after scripts/Install-Local.ps1)
+claude mcp add --transport stdio roslynskills -- dotnet "$HOME/.local/share/RoslynSkills/engine/RoslynSkills.McpServer.dll" --mode slim
+```
+
+#### Standard MCP JSON (`.mcp.json`, Claude Desktop, Antigravity, Cursor, VS Code, Gemini CLI)
+
+```json
+{
+  "mcpServers": {
+    "roslynskills": {
+      "command": "dotnet",
+      "args": [
+        "<install-root>/engine/RoslynSkills.McpServer.dll",
+        "--mode",
+        "slim"
+      ],
+      "env": {}
+    }
+  }
+}
+```
+
+*(You can also set `"command": "<install-root>/bin/roslyn-mcp"` or `"<install-root>/bin/roslyn-mcp.cmd"` with `"args": ["--mode", "slim"`].)*
+
+#### OpenAI Codex (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.roslynskills]
+command = "dotnet"
+args = ["<install-root>/engine/RoslynSkills.McpServer.dll", "--mode", "slim"]
+```
+
+### Step 3: Verify & Understand the 13 Slim MCP Tools
+
+Quick version & stdio smoke check:
+
+- Run `dotnet <install-root>/engine/RoslynSkills.McpServer.dll --version` (or `roslyn-mcp --version`) to print the exact installed server version and git SHA.
+- Run `dotnet <install-root>/engine/RoslynSkills.McpServer.dll --help` to confirm CLI options (`--mode full|slim`, `--version`, `--help`).
+- On `initialize`, the server returns a compact inline parameter cheat-sheet in `InitializeResult.instructions` so agents can call tools immediately without reading schema files.
+
+The **13 slim tools** exposed by `--mode slim`:
+
+| Group | MCP Tool | Purpose |
+|---|---|---|
+| **Mindspace & zero-disk reads** | `roslyn_context` | 1-call symbol mindspace: definition + refs + interface-aware callers + callees + implementations + diagnostics (`ctx.symbol_context`). |
+| | `roslyn_member` | Zero-disk full method/member body read by `symbol`, `member_name`, or `file_path` + `line`/`column` (`ctx.member_source`). |
+| | `roslyn_search` | Zero-disk overlay search with Roslyn AST `syntax_filter` (`code`/`declarations`/`invocations`/`identifiers`/`comments`/`strings`) and batched `patterns` (`ctx.search_text`). |
+| **Semantic navigation** | `roslyn_nav_symbol` | Go to definition (with optional `include_body`) or find `symbol_name` in file (`nav.go_to_definition` / `nav.find_symbol`). |
+| | `roslyn_nav_references` | Solution-wide references for a single `symbol` or `symbols` batch (`nav.find_references`). |
+| | `roslyn_nav_invocations` | Call sites and object creations for `symbol` or `symbols` batch (`nav.find_invocations`). |
+| | `roslyn_nav_call_hierarchy` | Call graph (`max_depth=1` default; includes interface-dispatched callers via `implemented_member`). |
+| | `roslyn_nav_implementations` | Implementing concrete types/members and derived interfaces (`nav.find_implementations`). |
+| **Diagnostics** | `roslyn_diag_snapshot` | Multi-project Roslyn compiler diagnostics snapshot by `directory_path` or `file_paths` (`diag.get_workspace_snapshot`). |
+| **Structured edits** | `roslyn_edit_rename` | Solution-wide rename by `symbol` or `file_path`/`line`/`column` with XML doc crefs and post-edit diagnostics (`edit.rename_symbol`). |
+| | `roslyn_edit_transaction` | Atomic multi-file edits with `expected_sha256` / `expected_file_hashes` preconditions and crash-safe rollback (`edit.transaction`). |
+| | `roslyn_edit_code_fix` | Discover or apply Roslyn MEF `CodeFixProvider` fixes (`edit.apply_code_fix`). |
+| **Generic escape hatch** | `roslyn_run` | Invoke any other command by `command_id` (`ctx.read_window`, `ctx.file_outline`, `edit.apply_refactoring`, `edit.format_document`, `edit.change_signature`, `nav.call_path`, `analyze.impact_slice`, `query.batch`, `workspace.*`, `daemon.list`, `daemon.stop`). |
+
+**Multi-worktree & routing notes for MCP:**
+
+- **Git worktrees:** A single `RoslynSkills.McpServer` process can serve multiple repositories and git worktrees simultaneously. Always pass `workspace_path` (worktree root or `.slnx`/`.sln` path) on tool calls when operating outside the server's startup CWD; each worktree routes to its own isolated `WorkspaceHost` daemon.
+- **Read-only / auditor mode:** Pass `--read-only` (or set `ROSLYNSKILLS_MCP_READ_ONLY=true`) to hide all mutating tools from `tools/list` and fail closed (`-32600`) on any mutating `tools/call` (including mutating `command_id`s via `roslyn_run`).
+- **Environment knobs:**
+  - `ROSLYNSKILLS_MCP_MODE=slim|full` — default mode when `--mode` is omitted (`full` is the backward-compatible default).
+  - `ROSLYNSKILLS_MCP_READ_ONLY=true|1` — fail-closed read-only mode for reviewer/auditor agents.
+  - `ROSLYNSKILLS_MCP_ROUTING=off` or `ROSCLI_DAEMON=off` — disable `WorkspaceHost` daemon routing and run in-process.
+
+---
+
+## Installing & Starting `roscli` (CLI Lane)
+
+### Step 1: Install `roscli`
+
+#### Option A: Unified NativeAOT `roscli` + shared `engine/` (recommended)
+
+If you ran `pwsh -File scripts/Install-Local.ps1` above, NativeAOT `roscli` is already installed in `<install-root>/bin` alongside `engine/RoslynSkills.Cli.dll` — just ensure `<install-root>/bin` is on `PATH`.
+
+`roscli` sends eligible hot-workspace commands directly to `WorkspaceHost` (`~54–71 ms` warm) and transparently falls back to `../engine/RoslynSkills.Cli.dll` (via `dotnet`, or `ROSCLI_FULL_PATH` / `PATH`) when cold or for lifecycle/help/stdin verbs. `roscli --version` prints both `client_version` and `engine_version`. Set `ROSCLI_FAST=off` to bypass fast routing.
+
+#### Option B: Managed .NET global tool (`roscli`) from NuGet
 
 ```powershell
 dotnet tool install --global DNAKode.RoslynSkills.Cli --prerelease
 ```
 
-Bootstrap and bind the hot workspace:
+`DNAKode.RoslynSkills.Cli` installs the managed `roscli` global tool (which includes `WorkspaceHost` and all `70` commands; `~365–465 ms` warm).
+
+### Step 2: Bootstrap and Bind the Hot Workspace
 
 ```powershell
 dotnet restore MySolution.slnx
@@ -60,10 +225,13 @@ roscli daemon.run --repo-root .
 
 2. **Self-managed detached host (`roscli workspace.use` / `roscli daemon.start`):** reuses any live host for the workspace key (guarded by a per-key lock), otherwise launches detached (`CREATE_BREAKAWAY_FROM_JOB` on Windows when allowed; when breakaway is refused, logs a warning with the caller's job flags and process chain to both the response and `<hash>.log` and uses WMI `Win32_Process.Create`, unless `ROSCLI_DAEMON_LAUNCH=nodetach` or `--nodetach` keeps it inside the caller job with `daemon_lifetime: "caller_job"`). Detached hosts are bounded by an idle timeout (default 30 min; `ROSLYNSKILLS_DAEMON_IDLE_TIMEOUT_MINUTES` / `--idle-timeout-minutes`) and a per-user host cap (default 8; `ROSLYNSKILLS_MAX_DAEMON_HOSTS`). Inspect active hosts with `roscli daemon.list` and clean up missing-worktree or all hosts with `roscli daemon.prune [--all]`.
 
-First semantic flow (runs on the preloaded hot workspace + live in-memory overlay index, refreshed from disk before each call; `roscli` (`%LOCALAPPDATA%\RoslynSkills\bin\roscli.exe`, NativeAOT) gives `~54–71 ms` warm wall times and automatically falls back to `roscli-slow` (the full managed CLI) when cold or for lifecycle/help/stdin commands):
+### Step 3: First Semantic Flow
+
+All of the following run against the preloaded hot workspace + live in-memory overlay index, refreshed from disk before each call:
 
 ```powershell
 roscli ctx.symbol_context --symbol MyNamespace.MyImpl.Handle --brief true
+roscli ctx.member_source --symbol MyNamespace.MyImpl.Handle --mode member
 roscli ctx.search_text --pattern Execute --whole-word true --syntax-filter declarations
 roscli ctx.read_window src/MyProject/File.cs 1 100
 roscli nav.find_references --symbols MyNamespace.TypeA.Foo,MyNamespace.TypeB.Bar --max-results 50
@@ -76,14 +244,14 @@ roscli diag.get_workspace_snapshot --directory-path src/MyProject --brief true -
 Use this sequence to reduce retries and avoid tool-learning churn:
 
 1. In a fresh worktree, run `dotnet restore` before binding the workspace. (`workspace.use` also auto-restores projects missing `project.assets.json` or metadata references unless `ROSLYNSKILLS_AUTO_RESTORE=false`, and reports any unresolved projects in `unresolved_projects` and `workspace_diagnostics`.)
-2. Bind the solution once with `roscli workspace.use <solution.sln|.slnx> --require-solution true` (or start `roscli daemon.run` in a host runner first so the host is visible and stoppable there, then call `workspace.use` to reuse it). Subsequent read-only semantic commands and exact/semantic edits reuse the hot workspace automatically and re-read files modified on disk before each call. Use `roscli daemon.list` to inspect active hosts and `roscli daemon.prune [--all]` to clean them up.
-3. Set `ROSCLI_DAEMON=required` when you want calls that cannot use the hot workspace (or when the daemon is unavailable) to fail closed instead of reloading the solution in-process.
-4. Every command returns the same flat JSON envelope (`Ok`, `CommandId`, `Version`, `Preview`, `Data`, `Telemetry`, `Transport`, `Errors`, `TraceId`, `Summary`) whether it runs in-process or through the daemon: the command's own payload is always directly at top-level `Data`, and `Transport.mode` (`"daemon"` vs `"in_process"`) reports how it ran.
-5. Keep reads compact (`--brief true`, bounded `--max-results`) and check `Data.workspace_context.mode` / `Data.workspace_context.project_resolved` on file queries.
-6. Prefer direct semantic commands (`nav.*`, `ctx.*`, `analyze.*`, `edit.*`, `diag.*`) before exploratory `describe-command` or text search; batch read-only discovery with `query.batch` or `nav.find_symbol_batch`.
-7. Validate with diagnostics and build/tests before finalizing.
+2. **In MCP sessions (`--mode slim`):** call `roslyn_context`, `roslyn_member`, `roslyn_search`, `roslyn_nav_*`, `roslyn_diag_snapshot`, or `roslyn_edit_*` directly — the server auto-binds `WorkspaceHost` on the first call. In git worktrees, always pass `workspace_path`.
+3. **In CLI sessions:** bind the solution once with `roscli workspace.use <solution.sln|.slnx> --require-solution true` (add `--wait-warmup true` when deterministic warm latency matters, or start `roscli daemon.run` in a host runner first). Set `ROSCLI_DAEMON=required` when calls that cannot use the hot workspace should fail closed instead of reloading in-process.
+4. Every command returns the same flat JSON envelope (`Ok`, `CommandId`, `Version`, `Preview`, `Data`, `Telemetry`, `Transport`, `Errors`, `TraceId`, `Summary`) whether it runs in-process, through the daemon, or over MCP: the command's payload is always directly at top-level `Data`, and `Transport.mode` (`"daemon"`, `"mcp"`, `"in_process"`) reports how it ran.
+5. Start symbol investigations with `ctx.symbol_context` (`roslyn_context`), read full method bodies zero-disk with `ctx.member_source` (`roslyn_member`), keep reads bounded (`--brief true`, `--max-results`), and check `Data.workspace_context.mode` / `Data.workspace_context.project_resolved`.
+6. Prefer direct semantic commands (`nav.*`, `ctx.*`, `analyze.*`, `edit.*`, `diag.*`) before exploratory `describe-command` or raw text search; batch read-only discovery with `query.batch`, `--symbols`, or `nav.find_symbol_batch`.
+7. Validate with scoped `diag.get_workspace_snapshot --directory-path` before full `dotnet build`/`dotnet test`. Stop only your own worktree daemon (`roscli daemon.stop --repo-root <path>`) at closeout.
 
-High-call performance mode (from source checkout):
+High-call performance mode (from source checkout without NativeAOT):
 
 ```powershell
 scripts\roscli-warm.cmd
@@ -98,7 +266,7 @@ $env:ROSCLI_REFRESH_PUBLISHED = "1"
 
 ## Text-First vs Roscli (Real Run Fragments)
 
-These are from recorded paired runs under `artifacts/`.
+These are from recorded paired runs under `artifacts/` (see [docs/ROSLYN_HARNESS_INTEGRATION_REPORT.md](docs/ROSLYN_HARNESS_INTEGRATION_REPORT.md) for the full `CalcDb.slnx` Pass 1–5 benchmark suite comparing NativeAOT `roscli`, `McpServer --mode slim`, `Roslyn LSP`, `csharp-ls`, and `rg`).
 
 ### Fragment A: roscli can be strictly cheaper
 
@@ -130,13 +298,26 @@ Command-sequence fragment from the high-overhead `skill-minimal` treatment:
 - `roscli edit.rename_symbol ...`
 - `roscli diag.get_file_diagnostics ...`
 
-Interpretation: Roslyn call success alone is not enough. Prompt posture and command-surface ergonomics determine whether semantic tooling is net-positive in end-to-end runs.
+Interpretation: Roslyn call success alone is not enough. Prompt posture, compact schemas (`--mode slim`), and 1-call compound commands (`ctx.symbol_context`) determine whether semantic tooling is net-positive in end-to-end runs.
 
 Roadmap note:
 
 - TODO: evaluate first-class XAML-aware workflows alongside Roslyn C# semantics, and document recommended mixed-mode handling.
 
-## Agent Intro Prompt (Copy/Paste)
+## Agent Intro Prompts (Copy/Paste)
+
+### For MCP-enabled agents (`RoslynSkills.McpServer --mode slim`)
+
+```text
+Use the roslynskills MCP tools for C#/.NET navigation, reads, edits, and diagnostics.
+1) In git worktrees, always pass workspace_path (worktree root or .slnx/.sln).
+2) Start symbol investigation with roslyn_context({symbol}) and full body reads with roslyn_member({symbol}).
+3) Use roslyn_search({pattern, syntax_filter}) for C# code search; keep built-in text search for non-C# files.
+4) Use roslyn_edit_rename / roslyn_edit_transaction (with expected_sha256) / roslyn_edit_code_fix for structured edits.
+5) Check edited folders with roslyn_diag_snapshot({directory_path}) before running dotnet build/test.
+```
+
+### For CLI-driven agents (`roscli`)
 
 ```text
 Use roscli for C#/.NET repo edits and diagnostics.
@@ -144,27 +325,27 @@ Use roscli for C#/.NET repo edits and diagnostics.
 2) Bind the hot workspace once: roscli workspace.use <solution.sln|.slnx> --require-solution true
 3) Use stable commands first: roscli list-commands --stable-only --ids-only
 4) Use describe-command only when argument shape is unclear
-5) Prefer semantic nav/ctx/analyze/edit/diag commands before text fallback
+5) Prefer ctx.symbol_context, ctx.member_source, ctx.search_text --syntax-filter, nav.*, edit.*, diag.* before text fallback
 6) Keep calls brief/bounded; check workspace_context.mode and project_resolved
-7) Verify diagnostics/build/tests before final answer
+7) Verify scoped diagnostics and build/tests before final answer
 ```
 
 ## Command Surface
 
-Current catalog snapshot (`0.1.6-preview.33`):
+Current catalog snapshot (`main` / Passes 5–9):
 
-- `roscli list-commands --ids-only` -> `70` commands (`61` core registry + `9` CLI lifecycle/onboarding verbs)
-- maturity counts: `stable=56`, `advanced=11`, `experimental=3`
+- `roscli list-commands --ids-only` -> `72` commands (`63` core registry + `9` CLI lifecycle/onboarding verbs)
+- maturity counts: `stable=58`, `advanced=11`, `experimental=3`
 - `roscli llmstxt` defaults to stable-only startup guidance (`--full` for complete catalog)
-- single descriptor-driven schema catalog (`CommandInputSchemaCatalog`) backs CLI `describe-command`, schema-aware CLI option coercion, and MCP `--mode full` / `--mode slim`
+- single descriptor-driven schema catalog (`CommandInputSchemaCatalog`) backs CLI `describe-command`, schema-aware CLI option coercion, and MCP `--mode full` (`63` tools) / `--mode slim` (`13` tools)
 
 Command families:
 
-- `nav.*`: solution-wide go-to-definition (source & metadata), symbol, references, implementations, overrides, invocations (including method groups, primary constructors, and explicit/target-typed `new` sites), and call-hierarchy/call-path (through lambdas, method groups, and implemented interface members via `edges[].implemented_member`). Accepts `--symbol Type.Member` across all 6 primary `nav.*` commands plus `--source-symbol` / `--target-symbol` on `nav.call_path`, and multi-symbol `--symbols` batching on `nav.find_references` and `nav.find_invocations`.
-- `ctx.*`: live in-memory overlay trigram/token search (`ctx.search_text` with AST `syntax_filter`: `code`/`comments`/`strings`/`identifiers`/`declarations`/`invocations` and batched `queries`), zero-disk line-window reads (`ctx.read_window` with SHA-256 and batched `windows`), compound one-call symbol mindspace (`ctx.symbol_context`: definition + refs + interface-aware callers + callees + implementations + diagnostics), plus `ctx.file_outline`, `ctx.member_source`, `ctx.symbol_envelope`, `ctx.changed_files`
+- `nav.*`: solution-wide go-to-definition (source & metadata, with zero-disk `--include-body` / `--max-body-lines` from `WorkspaceOverlayIndex`), symbol, references, implementations, overrides, invocations (including method groups, primary constructors, and explicit/target-typed `new` sites), and call-hierarchy/call-path (through lambdas, method groups, and implemented interface members via `edges[].implemented_member`). Accepts `--symbol Type.Member` across all 6 primary `nav.*` commands plus `--source-symbol` / `--target-symbol` on `nav.call_path`, and multi-symbol `--symbols` batching on `nav.find_references` and `nav.find_invocations`.
+- `ctx.*`: live in-memory overlay trigram/token search (`ctx.search_text` with AST `syntax_filter`: `code`/`comments`/`strings`/`identifiers`/`declarations`/`invocations` and batched `queries`), zero-disk full member/body reads (`ctx.member_source` with `--symbol`, default `max_chars=32000`, `file_sha256`, and compact single-copy payloads via default `include_edit_target_text=false`), zero-disk line-window reads (`ctx.read_window` with SHA-256 and batched `windows`), compound one-call symbol mindspace (`ctx.symbol_context`: definition up to 200 lines + refs + interface-aware callers + callees + implementations + diagnostics), plus overlay-backed `ctx.file_outline`, `ctx.symbol_envelope`, and `ctx.changed_files`.
 - `analyze.*`: analysis slices (control flow, dataflow, `--symbol`-capable `impact_slice`) and risk scans
 - `diag.*`: file, multi-project workspace/directory, and solution diagnostics snapshots and diffs
-- `edit.*`: `--symbol`-capable semantic edits (`edit.rename_symbol`, `edit.change_signature`), atomic multi-file `edit.transaction` / `edit.batch_exact` with `expected_sha256` / `expected_file_hashes` optimistic preconditions and crash-safe temp-file/rename/rollback writes, Roslyn `edit.apply_code_fix`, member-scoped edits, and worktree-aware `edit.claim`
+- `edit.*`: `--symbol`-capable semantic edits (`edit.rename_symbol`, `edit.change_signature`), built-in Roslyn refactorings (`edit.apply_refactoring`: Extract Method, Inline Method/Temp, Introduce Local, Encapsulate Field, Move Type, Invert If, etc. via `--symbol`, `selection_text`, or `line`/`column`), `.editorconfig`-aware `edit.format_document` (file/span/member/directory, `apply: false` check, `organize_usings`), atomic multi-file `edit.transaction` / `edit.batch_exact` with `expected_sha256` / `expected_file_hashes` optimistic preconditions, `abort_on_new_errors`, and crash-safe temp-file/rename/rollback writes, Roslyn `edit.apply_code_fix`, member-scoped edits (with opt-in `--format true`), and worktree-aware `edit.claim`
 - `repair.*`: diagnostics-driven repair planning/application
 - `session.*`: non-destructive single-file edit loop (`.cs`/`.csx`)
 - `workspace.*` / `daemon.*`: hot-workspace bind (`workspace.use --wait-warmup`), preload, status (`warmup_state`, `projects_warmed`, `overlay_index` stats), refresh, and daemon lifecycle
@@ -189,7 +370,7 @@ Guide: `docs/xml/PIT_OF_SUCCESS.md`
 
 ## Complementary .NET Tooling
 
-Use `roscli` for in-repo semantic coding tasks.
+Use `roscli` / `RoslynSkills.McpServer` for in-repo semantic coding tasks.
 Use `dotnet-inspect` for external package/framework API intelligence.
 Default Rich Lander companion tool for day-to-day .NET API/dependency questions: `dotnet-inspect`.
 
@@ -211,8 +392,12 @@ dotnet tool install --global dotnet-inspect
 Practical split:
 
 - package/API overload/version questions -> `dotnet-inspect`
-- workspace symbol edits/diagnostics -> `roscli`
-- migrations -> inspect external API first, then edit with roscli
+- workspace symbol edits/diagnostics -> `roscli` / `RoslynSkills.McpServer`
+- migrations -> inspect external API first, then edit with RoslynSkills
+
+## Related Semantic Agent Tooling
+
+- **[SmalltalkGenie](https://github.com/KentBeck/SmalltalkGenie)** (Kent Beck): an MCP server running directly inside a live Pharo Smalltalk image, exploring the same semantic-first thesis ("agents should manipulate language models and refactoring engines, not fragile flat text") from the live-image side — including 48 Refactoring Browser operations, in-process test execution, and test-gated image saves. See comparative notes and cross-pollination ideas in [docs/ECOSYSTEM_NOTES.md](docs/ECOSYSTEM_NOTES.md#sibling-semantic-first-project-kent-becks-smalltalkgenie-2026-12-06).
 
 ## Optional: Release Bundle (CLI + MCP + Transport + Skills)
 
@@ -232,7 +417,9 @@ Bundle includes:
 
 - `bin/roscli(.cmd)`
 - `bin/xmlcli(.cmd)`
-- `mcp/RoslynSkills.McpServer.dll`
+- `bin/roslyn-mcp(.cmd)`
+- `bin/roslyn-transport(.cmd)`
+- `engine/RoslynSkills.McpServer.dll`, `engine/RoslynSkills.Cli.dll`, `engine/RoslynSkills.WorkspaceHost.dll`
 - `transport/RoslynSkills.TransportServer.dll`
 - `PIT_OF_SUCCESS.md`
 - skills + references
@@ -244,7 +431,7 @@ Bundle includes:
 
 Recommended:
 
-- `roslynskills-tight-skill-<version>.zip` for low-churn production loops
+- `roslynskills-tight-skill-<version>.zip` for low-churn production CLI loops
 - `roslynskills-research-skill-<version>.zip` for deeper guided workflows
 
 ## Troubleshooting
@@ -267,36 +454,17 @@ If installing from downloaded local nupkg:
 dotnet tool install --global DNAKode.RoslynSkills.Cli --version <version> --add-source <folder-containing-nupkg> --ignore-failed-sources
 ```
 
-## Optional: MCP Mode
+If NativeAOT `roscli` prints `roscli: no daemon answered and the managed RoslynSkills CLI engine was not found`:
 
-Example MCP server wiring (`--mode slim` exposes 12 high-leverage descriptor-driven tools at `6,016 B` / `~1.5K` tokens `tools/list`, a `93.3%` context reduction vs. `--mode full`, and connects directly to `WorkspaceHost` over a persistent pipe with auto-bind):
-
-- command: `dotnet`
-- args: `"<unzipped>/mcp/RoslynSkills.McpServer.dll"`, `"--mode"`, `"slim"`
-
-Example `claude-mcp.json`:
-
-```json
-{
-  "mcpServers": {
-    "roslyn": {
-      "type": "stdio",
-      "command": "dotnet",
-      "args": ["<unzipped>/mcp/RoslynSkills.McpServer.dll", "--mode", "slim"],
-      "env": {}
-    }
-  }
-}
-```
-
-**CLI vs. MCP trade-off:** With `--mode slim`, `RoslynSkills.McpServer` projects **12** focused tools (`roslyn_search`, `roslyn_context`, `roslyn_nav_symbol`, `roslyn_nav_references`, `roslyn_nav_invocations`, `roslyn_nav_call_hierarchy`, `roslyn_nav_implementations`, `roslyn_diag_snapshot`, `roslyn_edit_rename`, `roslyn_edit_transaction`, `roslyn_edit_code_fix`, `roslyn_run`) from the single `CommandInputSchemaCatalog` at **`~6 KB`** over a direct persistent `WorkspaceHost` pipe (`4.8–15.6 ms` warm on `CalcDb.slnx`, auto-binding on first workspace call), and returns a compact inline parameter cheat-sheet in `InitializeResult.instructions` so agents do not need extra schema-read turns before calling tools. `--mode full` exposes complete property schemas for all `61` registry commands (`90.5 KB`, `0` parameterized schema-less tools) for backward compatibility. In CLI loops, **`roscli` (NativeAOT, falling back to `roscli-slow`) + `WorkspaceHost` + `roslynskills-tight` skill** (`0` per-turn schema tax, compact JSON on redirected stdout, `~54–71 ms` warm) remains the default; see [docs/ROSLYN_HARNESS_INTEGRATION_REPORT.md](docs/ROSLYN_HARNESS_INTEGRATION_REPORT.md).
+- Re-run `pwsh -File scripts/Install-Local.ps1` so `../engine/RoslynSkills.Cli.dll` is present next to `bin/roscli`, or set `ROSCLI_FULL_PATH` to the full path of `RoslynSkills.Cli.dll` (or the `roscli` managed global tool).
 
 ## Gemini CLI Compatibility (Early Support)
 
 Current status:
 
+- works with `RoslynSkills.McpServer --mode slim` via standard stdio MCP config, or via `roscli` CLI
 - benchmark preflight probes `gemini` plus Windows shims
-- recommended startup remains `llmstxt` -> `list-commands` -> targeted commands
+- recommended CLI startup remains `llmstxt` -> `list-commands` -> targeted commands
 
 Quick check:
 
@@ -305,7 +473,7 @@ gemini --version
 roscli list-commands --stable-only --ids-only
 ```
 
-Reference: `docs/ECOSYSTEM_NOTES.md`
+Reference: [docs/ECOSYSTEM_NOTES.md](docs/ECOSYSTEM_NOTES.md)
 
 ## For Maintainers
 
@@ -319,7 +487,7 @@ Preview release process:
 
 1. Run `Publish NuGet Preview` workflow.
 2. Set:
-   - `version`: e.g. `0.1.6-preview.21`
+   - `version`: e.g. `0.1.6-preview.34`
    - `run_tests`: `true`
    - `publish`: `true`
    - `publish_release`: `true`
@@ -379,18 +547,21 @@ Wrapper envs:
 
 Repository layout:
 
-- `src/`: contracts, core commands, CLI, benchmark tooling
-- `tests/`: command/CLI/benchmark test suites
+- `src/`: contracts, core commands, managed CLI engine (`RoslynSkills.Cli`), NativeAOT front door (`roscli`), `WorkspaceHost` daemon, `McpServer`, `TransportServer`, `XmlSkills`, benchmark tooling
+- `tests/`: command/CLI/MCP/benchmark test suites (`396` tests)
 - `benchmarks/`: manifests, scripts, prompts, scoring, reports
 - `docs/PIT_OF_SUCCESS.md`: canonical pit-of-success guidance
+- `docs/architecture.md`: implemented architecture overview
+- `docs/ROSLYN_HARNESS_INTEGRATION_REPORT.md`: empirical CLI/MCP/LSP/`rg` benchmark study
 - `skills/`: reusable agent skill packs
 - `AGENTS.md`: execution doctrine and meta-learning log
 - `ROSLYN_AGENTIC_CODING_RESEARCH_PROPOSAL.md`: research design and gates
 
-Run CLI from source:
+Run CLI or MCP server from source:
 
 ```powershell
 dotnet run --project src/RoslynSkills.Cli -- list-commands --ids-only
+dotnet run --project src/RoslynSkills.McpServer -- --mode slim
 ```
 
 Repo-root wrappers:

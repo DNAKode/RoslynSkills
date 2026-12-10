@@ -59,6 +59,7 @@ public sealed class EditTransactionCommand : IAgentCommand
         InputParsing.ValidateOptionalBool(input, "atomic", errors);
         InputParsing.ValidateOptionalBool(input, "continue_on_error", errors);
         InputParsing.ValidateOptionalBool(input, "include_diagnostics", errors);
+        InputParsing.ValidateOptionalBool(input, "abort_on_new_errors", errors);
         InputParsing.ValidateOptionalInt(input, "max_diagnostics", errors, minValue: 1, maxValue: 5_000);
         ValidateOptionalHashProperty(input, "expected_sha256", "Top-level", errors);
         ValidateOptionalHashProperty(input, "expected_content_hash", "Top-level", errors);
@@ -81,6 +82,7 @@ public sealed class EditTransactionCommand : IAgentCommand
         bool atomic = InputParsing.GetOptionalBool(input, "atomic", defaultValue: true);
         bool continueOnError = InputParsing.GetOptionalBool(input, "continue_on_error", defaultValue: false);
         bool includeDiagnostics = InputParsing.GetOptionalBool(input, "include_diagnostics", defaultValue: true);
+        bool abortOnNewErrors = InputParsing.GetOptionalBool(input, "abort_on_new_errors", defaultValue: false);
         int maxDiagnostics = InputParsing.GetOptionalInt(input, "max_diagnostics", defaultValue: 200, minValue: 1, maxValue: 5_000);
         string? workspacePath = WorkspaceInput.GetOptionalWorkspacePath(input);
         string? workspaceHandle = WorkspaceInput.GetOptionalWorkspaceHandle(input);
@@ -209,6 +211,65 @@ public sealed class EditTransactionCommand : IAgentCommand
             }
         }
 
+        WorkspaceContextInfo? workspaceContext = null;
+        object? diagnosticsAfterEdit = null;
+        int? errorsBeforeEdit = null;
+        bool abortedDueToNewErrors = false;
+        bool diagnosticsAlreadyEvaluated = false;
+
+        if (abortOnNewErrors && canWrite && pendingAtomicWrites.Count > 0 && orderedStates.Count > 0)
+        {
+            (IReadOnlyList<Diagnostic>? beforeSolutionDiagnostics, _) =
+                await TryEvaluateSolutionDiagnosticsAsync(
+                        orderedStates,
+                        workspacePath,
+                        workspaceHandle,
+                        useOriginalText: true,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            IReadOnlyList<Diagnostic> beforeDiagnostics = beforeSolutionDiagnostics ?? CompilationDiagnostics.GetDiagnostics(
+                orderedStates.Select(state => CSharpSyntaxTree.ParseText(state.Original, path: state.FilePath, cancellationToken: cancellationToken)).ToList(),
+                cancellationToken);
+            errorsBeforeEdit = CompilationDiagnostics.Normalize(beforeDiagnostics)
+                .Count(d => string.Equals(d.severity, "Error", StringComparison.OrdinalIgnoreCase));
+
+            (IReadOnlyList<Diagnostic>? afterSolutionDiagnostics, workspaceContext) =
+                await TryEvaluateSolutionDiagnosticsAsync(
+                        orderedStates,
+                        workspacePath,
+                        workspaceHandle,
+                        useOriginalText: false,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+            IReadOnlyList<Diagnostic> afterDiagnostics = afterSolutionDiagnostics ?? CompilationDiagnostics.GetDiagnostics(
+                orderedStates.Select(state => CSharpSyntaxTree.ParseText(state.Current, path: state.FilePath, cancellationToken: cancellationToken)).ToList(),
+                cancellationToken);
+            NormalizedDiagnostic[] allNormalized = CompilationDiagnostics.Normalize(afterDiagnostics);
+            NormalizedDiagnostic[] normalizedDiagnostics = allNormalized.Take(maxDiagnostics).ToArray();
+            int afterErrors = allNormalized.Count(d => string.Equals(d.severity, "Error", StringComparison.OrdinalIgnoreCase));
+            int afterWarnings = allNormalized.Count(d => string.Equals(d.severity, "Warning", StringComparison.OrdinalIgnoreCase));
+
+            diagnosticsAfterEdit = new
+            {
+                total = afterDiagnostics.Count,
+                returned = normalizedDiagnostics.Length,
+                errors = afterErrors,
+                warnings = afterWarnings,
+                diagnostics = normalizedDiagnostics,
+            };
+            diagnosticsAlreadyEvaluated = true;
+
+            if (afterErrors > errorsBeforeEdit.Value)
+            {
+                abortedDueToNewErrors = true;
+                canWrite = false;
+                skippedApplyDueToErrors = true;
+                operationErrors.Add(new CommandError(
+                    "error_regression",
+                    $"Edit transaction introduced new compiler errors ({errorsBeforeEdit.Value} -> {afterErrors}) and was aborted because 'abort_on_new_errors=true'. No files were modified."));
+            }
+        }
+
         if (canWrite && pendingAtomicWrites.Count > 0)
         {
             AtomicBatchWriteResult commitResult = await EditFileText
@@ -265,15 +326,14 @@ public sealed class EditTransactionCommand : IAgentCommand
                 cancellationToken)
             .ConfigureAwait(false);
 
-        WorkspaceContextInfo? workspaceContext = null;
-        object? diagnosticsAfterEdit = null;
-        if (includeDiagnostics && !skippedApplyDueToErrors && orderedStates.Count > 0)
+        if (includeDiagnostics && !diagnosticsAlreadyEvaluated && !skippedApplyDueToErrors && orderedStates.Count > 0)
         {
             (IReadOnlyList<Diagnostic>? solutionDiagnostics, workspaceContext) =
                 await TryEvaluateSolutionDiagnosticsAsync(
                         orderedStates,
                         workspacePath,
                         workspaceHandle,
+                        useOriginalText: false,
                         cancellationToken)
                     .ConfigureAwait(false);
 
@@ -332,6 +392,9 @@ public sealed class EditTransactionCommand : IAgentCommand
             apply_changes = apply,
             atomic,
             continue_on_error = continueOnError,
+            abort_on_new_errors = abortOnNewErrors,
+            aborted_due_to_new_errors = abortedDueToNewErrors,
+            errors_before_edit = errorsBeforeEdit,
             wrote_files = writtenPaths.Count > 0,
             wrote_file_count = writtenPaths.Count,
             operation_count = totalOperations,
@@ -760,6 +823,7 @@ public sealed class EditTransactionCommand : IAgentCommand
         IReadOnlyList<TransactionFileState> states,
         string? workspacePath,
         string? workspaceHandle,
+        bool useOriginalText,
         CancellationToken cancellationToken)
     {
         Solution? baseSolution = null;
@@ -827,7 +891,7 @@ public sealed class EditTransactionCommand : IAgentCommand
 
             foreach (Document doc in docs)
             {
-                updatedSolution = updatedSolution.WithDocumentText(doc.Id, state.Current);
+                updatedSolution = updatedSolution.WithDocumentText(doc.Id, useOriginalText ? state.Original : state.Current);
                 affectedDocumentIds.Add(doc.Id);
             }
         }

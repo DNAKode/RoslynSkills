@@ -86,6 +86,7 @@ public sealed class ReplaceInMemberCommand : IAgentCommand
         string newText = input.GetProperty("new_text").GetString() ?? string.Empty;
         bool replaceAll = InputParsing.GetOptionalBool(input, "replace_all", defaultValue: false);
         bool apply = InputParsing.GetOptionalBool(input, "apply", defaultValue: true);
+        bool format = InputParsing.GetOptionalBool(input, "format", defaultValue: false);
         bool includeDiagnostics = InputParsing.GetOptionalBool(input, "include_diagnostics", defaultValue: true);
         int maxDiagnostics = InputParsing.GetOptionalInt(input, "max_diagnostics", defaultValue: 50, minValue: 1, maxValue: 2_000);
         int previewChars = InputParsing.GetOptionalInt(input, "preview_chars", defaultValue: 96, minValue: 16, maxValue: 2_000);
@@ -131,6 +132,20 @@ public sealed class ReplaceInMemberCommand : IAgentCommand
             originalContent.AsSpan(0, targetSpan.Start),
             updatedTarget,
             originalContent.AsSpan(targetSpan.End));
+        if (format)
+        {
+            string lineEnding = originalContent.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+            int formatLen = Math.Clamp(updatedTarget.Length, 0, Math.Max(0, updatedContent.Length - targetSpan.Start));
+            updatedContent = await FormatDocumentCommand.FormatSourceTextAsync(
+                    filePath,
+                    updatedContent,
+                    lineEnding,
+                    new[] { new TextSpan(targetSpan.Start, formatLen) },
+                    existingDocument: analysis.Document,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         bool changed = !string.Equals(originalContent, updatedContent, StringComparison.Ordinal);
         bool wroteFile = false;
         if (apply && changed)

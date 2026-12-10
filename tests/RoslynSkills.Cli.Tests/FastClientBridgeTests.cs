@@ -141,11 +141,11 @@ public sealed class FastClientBridgeTests
                 }
             }
 
-            // Lifecycle verbs are not served by the bridge: the client hands them to roscli-slow.
+            // Lifecycle verbs are not served by the bridge: the client hands them to the managed CLI engine.
             (int statusExit, _, string statusErr) = await RunAsync(fastDll, root, new[] { "daemon.status" }, daemonMode: "auto",
                 environmentOverrides: new Dictionary<string, string> { ["PATH"] = emptyBin, ["ROSCLI_FULL_PATH"] = Path.Combine(emptyBin, "missing") });
             Assert.Equal(127, statusExit);
-            Assert.Contains("roscli-slow was not found", statusErr, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("managed RoslynSkills CLI engine was not found", statusErr, StringComparison.OrdinalIgnoreCase);
         }
         finally
         {
@@ -159,6 +159,168 @@ public sealed class FastClientBridgeTests
 
             try { Directory.Delete(root, recursive: true); } catch { }
             _ = manager;
+        }
+    }
+
+    [Fact]
+    public async Task FastClient_Version_ResolvesDllEngineAndReportsClientAndEngineVersions()
+    {
+        string cliDll = typeof(CliApplication).Assembly.Location;
+        string fastDll = ResolveFastClientDll();
+        string root = Path.Combine(Path.GetTempPath(), $"roslynskills-fast-ver-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            (int exitCode, string stdout, string stderr) = await RunAsync(
+                fastDll,
+                root,
+                new[] { "--version" },
+                daemonMode: "auto",
+                environmentOverrides: new Dictionary<string, string> { ["ROSCLI_FULL_PATH"] = cliDll });
+
+            Assert.True(exitCode == 0, $"roscli --version failed.\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}");
+            using JsonDocument doc = JsonDocument.Parse(stdout);
+            Assert.True(doc.RootElement.GetProperty("Ok").GetBoolean());
+            Assert.Equal("cli.version", doc.RootElement.GetProperty("CommandId").GetString());
+            JsonElement data = doc.RootElement.GetProperty("Data");
+            Assert.False(string.IsNullOrWhiteSpace(data.GetProperty("engine_version").GetString()));
+            Assert.False(string.IsNullOrWhiteSpace(data.GetProperty("client_version").GetString()));
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task McpServer_VersionFlag_PrintsVersionAndExitsZero()
+    {
+        string mcpDll = ResolveSiblingDll("RoslynSkills.McpServer");
+        string root = Path.Combine(Path.GetTempPath(), $"roslynskills-mcp-ver-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            (int exitCode, string stdout, string stderr) = await RunAsync(
+                mcpDll,
+                root,
+                new[] { "--version" },
+                daemonMode: "auto");
+
+            Assert.True(exitCode == 0, $"McpServer --version failed.\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}");
+            Assert.StartsWith("roslynskills-mcp ", stdout.Trim(), StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task McpServer_ReadOnlyMode_HidesAndBlocksMutatingTools()
+    {
+        string mcpDll = ResolveSiblingDll("RoslynSkills.McpServer");
+        string root = Path.Combine(Path.GetTempPath(), $"roslynskills-mcp-ro-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(root);
+        try
+        {
+            ProcessStartInfo mcpStart = new("dotnet")
+            {
+                WorkingDirectory = root,
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+            };
+            mcpStart.ArgumentList.Add(mcpDll);
+            mcpStart.ArgumentList.Add("--mode");
+            mcpStart.ArgumentList.Add("slim");
+            mcpStart.ArgumentList.Add("--read-only");
+            mcpStart.Environment["ROSCLI_DAEMON"] = "off";
+
+            using Process mcp = Process.Start(mcpStart)!;
+            try
+            {
+                await mcp.StandardInput.WriteLineAsync("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}");
+                await mcp.StandardInput.FlushAsync();
+                string? initLine = await mcp.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.False(string.IsNullOrWhiteSpace(initLine));
+                using (JsonDocument initDoc = JsonDocument.Parse(initLine!))
+                {
+                    string instructions = initDoc.RootElement.GetProperty("result").GetProperty("instructions").GetString() ?? string.Empty;
+                    Assert.Contains("read-only", instructions, StringComparison.OrdinalIgnoreCase);
+                }
+
+                await mcp.StandardInput.WriteLineAsync("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}");
+                await mcp.StandardInput.FlushAsync();
+                string? listLine = await mcp.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.False(string.IsNullOrWhiteSpace(listLine));
+                using (JsonDocument listDoc = JsonDocument.Parse(listLine!))
+                {
+                    JsonElement tools = listDoc.RootElement.GetProperty("result").GetProperty("tools");
+                    Assert.Equal(10, tools.GetArrayLength()); // 9 read-only tools + read-only roslyn_run
+                    foreach (JsonElement tool in tools.EnumerateArray())
+                    {
+                        string name = tool.GetProperty("name").GetString()!;
+                        Assert.DoesNotContain("edit_", name, StringComparison.OrdinalIgnoreCase);
+                        Assert.True(tool.GetProperty("annotations").GetProperty("readOnlyHint").GetBoolean(), $"Tool '{name}' must advertise readOnlyHint=true.");
+                    }
+                }
+
+                // Mutating command via roslyn_run must fail closed with JSON-RPC error -32600.
+                await mcp.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new
+                {
+                    jsonrpc = "2.0",
+                    id = 3,
+                    method = "tools/call",
+                    @params = new
+                    {
+                        name = "roslyn_run",
+                        arguments = new
+                        {
+                            command_id = "edit.apply_refactoring",
+                            input = new { file_path = "Missing.cs", line = 1 },
+                        },
+                    },
+                }));
+                await mcp.StandardInput.FlushAsync();
+                string? blockedLine = await mcp.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.False(string.IsNullOrWhiteSpace(blockedLine));
+                using (JsonDocument blockedDoc = JsonDocument.Parse(blockedLine!))
+                {
+                    JsonElement error = blockedDoc.RootElement.GetProperty("error");
+                    Assert.Equal(-32600, error.GetProperty("code").GetInt32());
+                    Assert.Contains("read-only", error.GetProperty("message").GetString()!, StringComparison.OrdinalIgnoreCase);
+                }
+
+                // Read-only ping via roslyn_run succeeds.
+                await mcp.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new
+                {
+                    jsonrpc = "2.0",
+                    id = 4,
+                    method = "tools/call",
+                    @params = new
+                    {
+                        name = "roslyn_run",
+                        arguments = new { command_id = "system.ping", input = new { } },
+                    },
+                }));
+                await mcp.StandardInput.FlushAsync();
+                string? pingLine = await mcp.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30));
+                Assert.False(string.IsNullOrWhiteSpace(pingLine));
+                using (JsonDocument pingDoc = JsonDocument.Parse(pingLine!))
+                {
+                    Assert.True(pingDoc.RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("ok").GetBoolean());
+                }
+            }
+            finally
+            {
+                try { if (!mcp.HasExited) mcp.Kill(entireProcessTree: true); } catch { }
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(root, recursive: true); } catch { }
         }
     }
 

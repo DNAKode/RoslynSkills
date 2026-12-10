@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using RoslynSkills.Core.Commands;
@@ -7,8 +8,9 @@ using RoslynSkills.Core.Commands;
 namespace RoslynSkills.FastClient;
 
 /// <summary>
-/// <c>roscli</c>: forwards a roscli invocation to the warm daemon of the current repository and prints exactly what
-/// <c>roscli-slow</c> (the full managed CLI) would. Anything it cannot serve falls back to <c>roscli-slow</c>.
+/// <c>roscli</c>: thin native front door that forwards hot-workspace invocations to the warm daemon of the current
+/// repository and prints exactly what the managed CLI engine would. Anything it cannot serve falls back transparently
+/// to the internal managed engine (<c>../engine/RoslynSkills.Cli.dll</c>, <c>ROSCLI_FULL_PATH</c>, or PATH).
 /// </summary>
 internal static class Program
 {
@@ -52,9 +54,14 @@ internal static class Program
 
     private static bool NeedsFullCli(string[] args)
     {
+        if (args.Length > 0 && string.Equals(args[0], "version", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
         foreach (string arg in args)
         {
-            if (arg is "--no-daemon" or "--input-stdin" or "--help" or "-h" or "--version")
+            if (arg is "--no-daemon" or "--input-stdin" or "--help" or "-h" or "--version" or "-v")
             {
                 return true;
             }
@@ -174,52 +181,159 @@ internal static class Program
 
     private static int RunFullCli(string[] args)
     {
-        string? fullCli = FindFullCli();
-        if (fullCli is null)
+        (string FileName, string? PrefixArg)? target = FindFullCli();
+        if (target is null)
         {
-            Console.Error.WriteLine("roscli: no daemon answered and roscli-slow was not found. Set ROSCLI_FULL_PATH to its location.");
+            Console.Error.WriteLine("roscli: no daemon answered and the managed RoslynSkills CLI engine was not found (checked ../engine/RoslynSkills.Cli.dll and PATH). Set ROSCLI_FULL_PATH to its location.");
             return 127;
         }
 
-        ProcessStartInfo startInfo = new(fullCli) { UseShellExecute = false };
+        ProcessStartInfo startInfo = new(target.Value.FileName) { UseShellExecute = false };
+        if (!string.IsNullOrWhiteSpace(target.Value.PrefixArg))
+        {
+            startInfo.ArgumentList.Add(target.Value.PrefixArg);
+        }
+
         foreach (string arg in args)
         {
             startInfo.ArgumentList.Add(arg);
         }
 
+        string? clientVersion = GetClientInformationalVersion();
+        if (!string.IsNullOrWhiteSpace(clientVersion))
+        {
+            startInfo.Environment["ROSCLI_CLIENT_VERSION"] = clientVersion;
+        }
+
         using Process process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException($"Failed to start '{fullCli}'.");
+            ?? throw new InvalidOperationException($"Failed to start '{target.Value.FileName}'.");
         process.WaitForExit();
         return process.ExitCode;
     }
 
-    private static string? FindFullCli()
+    private static string? GetClientInformationalVersion()
     {
-        string? explicitPath = Environment.GetEnvironmentVariable("ROSCLI_FULL_PATH");
-        if (!string.IsNullOrWhiteSpace(explicitPath) && File.Exists(explicitPath))
+        Assembly assembly = typeof(Program).Assembly;
+        string? info = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(info))
         {
-            return explicitPath;
+            return info;
         }
 
-        string self = Path.GetFullPath(Environment.ProcessPath ?? string.Empty);
+        return assembly.GetName().Version?.ToString();
+    }
+
+    private static (string FileName, string? PrefixArg)? FindFullCli()
+    {
+        string? explicitPath = Environment.GetEnvironmentVariable("ROSCLI_FULL_PATH");
+        if (!string.IsNullOrWhiteSpace(explicitPath))
+        {
+            if (File.Exists(explicitPath))
+            {
+                return CreateLaunchTarget(explicitPath);
+            }
+
+            // Explicit override pointing to a missing path should not silently fall back elsewhere.
+            return null;
+        }
+
+        string baseDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (!string.IsNullOrWhiteSpace(baseDir))
+        {
+            string? parentDir = Path.GetDirectoryName(baseDir);
+            string[] engineDllCandidates = parentDir is not null
+                ? new[]
+                {
+                    Path.Combine(parentDir, "engine", "RoslynSkills.Cli.dll"),
+                    Path.Combine(baseDir, "engine", "RoslynSkills.Cli.dll"),
+                    Path.Combine(baseDir, "RoslynSkills.Cli.dll"),
+                    Path.Combine(parentDir, "cli", "RoslynSkills.Cli.dll"),
+                }
+                : new[]
+                {
+                    Path.Combine(baseDir, "engine", "RoslynSkills.Cli.dll"),
+                    Path.Combine(baseDir, "RoslynSkills.Cli.dll"),
+                };
+            foreach (string dllCandidate in engineDllCandidates)
+            {
+                if (File.Exists(dllCandidate))
+                {
+                    return CreateLaunchTarget(dllCandidate);
+                }
+            }
+        }
+
+        string? processPath = Environment.ProcessPath;
+        string selfFullPath = !string.IsNullOrWhiteSpace(processPath) &&
+                              !Path.GetFileNameWithoutExtension(processPath).Equals("dotnet", StringComparison.OrdinalIgnoreCase)
+            ? Path.GetFullPath(processPath)
+            : string.Empty;
         string[] names = OperatingSystem.IsWindows()
-            ? new[] { "roscli-slow.exe", "roscli-full.exe", "RoslynSkills.Cli.exe", "roscli.exe" }
-            : new[] { "roscli-slow", "roscli-full", "RoslynSkills.Cli", "roscli" };
-        string? selfDirectory = Path.GetDirectoryName(self);
-        IEnumerable<string> directories = (selfDirectory is null ? Array.Empty<string>() : new[] { selfDirectory })
+            ? new[] { "RoslynSkills.Cli.exe", "roscli.exe", "roscli-full.exe", "roscli-slow.exe" }
+            : new[] { "RoslynSkills.Cli", "roscli", "roscli-full", "roscli-slow" };
+        IEnumerable<string> directories = (string.IsNullOrWhiteSpace(baseDir) ? Array.Empty<string>() : new[] { baseDir })
             .Concat((Environment.GetEnvironmentVariable("PATH") ?? string.Empty).Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries));
         foreach (string directory in directories)
         {
             foreach (string name in names)
             {
                 string candidate = Path.Combine(directory, name);
-                if (File.Exists(candidate) && !string.Equals(Path.GetFullPath(candidate), self, StringComparison.OrdinalIgnoreCase))
+                if (File.Exists(candidate) &&
+                    (string.IsNullOrEmpty(selfFullPath) || !string.Equals(Path.GetFullPath(candidate), selfFullPath, StringComparison.OrdinalIgnoreCase)))
                 {
-                    return candidate;
+                    return CreateLaunchTarget(candidate);
                 }
             }
         }
 
         return null;
+    }
+
+    private static (string FileName, string? PrefixArg) CreateLaunchTarget(string path)
+        => path.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)
+            ? (ResolveDotnetExecutable(), path)
+            : (path, null);
+
+    private static string ResolveDotnetExecutable()
+    {
+        string? processPath = Environment.ProcessPath;
+        if (!string.IsNullOrWhiteSpace(processPath) &&
+            Path.GetFileNameWithoutExtension(processPath).Equals("dotnet", StringComparison.OrdinalIgnoreCase) &&
+            File.Exists(processPath))
+        {
+            return processPath;
+        }
+
+        string exeName = OperatingSystem.IsWindows() ? "dotnet.exe" : "dotnet";
+        string? dotnetRoot = Environment.GetEnvironmentVariable("DOTNET_ROOT");
+        if (!string.IsNullOrWhiteSpace(dotnetRoot))
+        {
+            string candidate = Path.Combine(dotnetRoot, exeName);
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+
+        if (OperatingSystem.IsWindows())
+        {
+            string programFiles = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "dotnet", "dotnet.exe");
+            if (File.Exists(programFiles))
+            {
+                return programFiles;
+            }
+        }
+        else
+        {
+            foreach (string unixCandidate in new[] { "/usr/local/share/dotnet/dotnet", "/usr/share/dotnet/dotnet" })
+            {
+                if (File.Exists(unixCandidate))
+                {
+                    return unixCandidate;
+                }
+            }
+        }
+
+        return "dotnet";
     }
 }

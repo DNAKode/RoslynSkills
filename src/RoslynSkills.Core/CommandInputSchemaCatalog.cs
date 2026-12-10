@@ -677,6 +677,7 @@ public static class CommandInputSchemaCatalog
             Str("type_name", "Target type declaration name.", req: true),
             Str("member_declaration", "Full C# member declaration code to add.", req: true),
             Bool("apply", "When false, run as dry-run (default true)."),
+            Bool("format", "When true, format the edited type span using Roslyn Formatter (default false)."),
             Int("max_diagnostics", "Maximum post-edit diagnostics returned.", min: 1),
         ], WorkspaceScopeParams()));
 
@@ -684,6 +685,7 @@ public static class CommandInputSchemaCatalog
         [
             Str("new_body", "Replacement C# block or expression body.", req: true),
             Bool("apply", "When false, run as dry-run (default true)."),
+            Bool("format", "When true, format the replaced method span using Roslyn Formatter (default false)."),
             Int("max_diagnostics", "Maximum post-edit diagnostics returned.", min: 1),
         ], WorkspaceScopeParams()));
 
@@ -708,6 +710,38 @@ public static class CommandInputSchemaCatalog
             Int("max_diagnostics", "Maximum post-edit diagnostics returned.", min: 1),
         ], WorkspaceScopeParams()));
 
+        Register("edit.apply_refactoring", Concat(
+        [
+            Str("symbol", "Optional Type.Member or Type symbol anchor (alternative to file_path + selection_text/line)."),
+            Str("file_path", "Path to a C# source file.", isPath: true),
+            Str("member_name", "Optional enclosing member name to scope selection_text."),
+            Str("selection_text", "Exact text snippet to select for refactoring (avoids raw character offsets)."),
+            Int("occurrence", "1-based occurrence index when selection_text matches multiple times.", min: 1),
+            Int("line", "Optional 1-based start line number.", min: 1),
+            Int("column", "Optional 1-based start column number.", min: 1),
+            Int("end_line", "Optional 1-based end line number for multi-line selections.", min: 1),
+            Int("end_column", "Optional 1-based end column number for selections.", min: 1),
+            Str("refactoring_title", "Exact or substring title of the Roslyn refactoring to apply."),
+            Str("provider", "Optional Roslyn CodeRefactoringProvider name filter (e.g. ExtractMethod, EncapsulateField)."),
+            Bool("apply", "When false, discover offered refactorings without writing files (default true)."),
+            Bool("format", "When true (default), span-format modified code using document .editorconfig options."),
+            Bool("abort_on_new_errors", "When true, abort without writing if post-edit compiler errors increase."),
+            Int("max_diagnostics", "Maximum post-edit diagnostics returned.", min: 1),
+        ], WorkspaceScopeParams()));
+
+        Register("edit.format_document", Concat(
+        [
+            Str("file_path", "Path to a C# source file to format.", isPath: true),
+            StrArr("file_paths", "Multiple C# file paths to format.", isPath: true, commaList: true),
+            Str("directory_path", "Directory of C# files to format recursively (excluding bin/obj/.git).", isPath: true),
+            Str("member_name", "Optional member name to scope single-file formatting."),
+            Int("start_line", "Optional 1-based start line for single-file span formatting.", min: 1),
+            Int("end_line", "Optional 1-based end line for single-file span formatting.", min: 1),
+            Bool("apply", "When false, check formatting changes without writing files (default true)."),
+            Bool("organize_usings", "When true, sort and deduplicate top-level using directives (default false)."),
+            Int("max_files", "Maximum files processed in directory mode (default 200).", min: 1),
+        ], WorkspaceScopeParams()));
+
         Register("edit.create_file", Concat(
         [
             Str("file_path", "Path of the file to create.", req: true, isPath: true),
@@ -715,6 +749,7 @@ public static class CommandInputSchemaCatalog
             Bool("overwrite", "Overwrite if file already exists."),
             Bool("create_directories", "Create missing parent directories."),
             Bool("apply", "When false, run as dry-run."),
+            Bool("format", "When true, format created C# file content via Roslyn Formatter (default false)."),
             Bool("include_diagnostics", "Evaluate C# diagnostics for .cs/.csx content."),
             Int("max_diagnostics", "Maximum diagnostics returned.", min: 1),
         ], WorkspaceScopeParams()));
@@ -742,6 +777,7 @@ public static class CommandInputSchemaCatalog
             Bool("replace_all", "Replace all occurrences inside the member."),
             Int("preview_chars", "Maximum diff preview characters.", min: 40),
             Bool("apply", "When false, run as dry-run (default true)."),
+            Bool("format", "When true, format the edited member span via Roslyn Formatter (default false)."),
             Bool("include_diagnostics", "Evaluate diagnostics after edit."),
             Int("max_diagnostics", "Maximum diagnostics returned.", min: 1),
         ], WorkspaceScopeParams()));
@@ -788,6 +824,7 @@ public static class CommandInputSchemaCatalog
             Bool("apply", "When false, validate and diagnose in memory without writing disk files (default true)."),
             Bool("atomic", "When true (default), write zero files if any operation or precondition fails."),
             Bool("continue_on_error", "Continue validating later operations after an error."),
+            Bool("abort_on_new_errors", "When true, abort without writing if post-edit compiler errors increase."),
             Bool("include_diagnostics", "Evaluate post-edit solution diagnostics (default true)."),
             Int("max_diagnostics", "Maximum post-edit diagnostics returned.", min: 1),
         ], WorkspaceScopeParams());

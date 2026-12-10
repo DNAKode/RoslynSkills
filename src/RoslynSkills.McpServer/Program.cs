@@ -37,13 +37,14 @@ internal static class Program
 
     private static HotCommandRouter? Router;
     private static McpToolMode ActiveMode = McpToolMode.Full;
+    private static bool ReadOnlyMode;
     private static ReadOnlyMemory<byte> CachedToolListResult;
     private static ReadOnlyMemory<byte> CachedResourceListResult;
     private static ReadOnlyMemory<byte> CachedResourceTemplateListResult;
 
     public static async Task<int> Main(string[] args)
     {
-        if (!TryParseOptions(args, out McpToolMode mode, out bool showHelp, out string? parseError))
+        if (!TryParseOptions(args, out McpToolMode mode, out bool readOnlyMode, out bool showHelp, out bool showVersion, out string? parseError))
         {
             await Console.Error.WriteLineAsync(parseError).ConfigureAwait(false);
             return 2;
@@ -51,11 +52,19 @@ internal static class Program
 
         if (showHelp)
         {
-            await Console.Error.WriteLineAsync("Usage: RoslynSkills.McpServer [--mode full|slim]").ConfigureAwait(false);
+            await Console.Error.WriteLineAsync("Usage: RoslynSkills.McpServer [--mode full|slim] [--read-only] [--version] [--help]").ConfigureAwait(false);
+            return 0;
+        }
+
+        if (showVersion)
+        {
+            (string displayVersion, string informationalVersion) = GetServerVersions();
+            await Console.Out.WriteLineAsync($"roslynskills-mcp {displayVersion} ({informationalVersion})").ConfigureAwait(false);
             return 0;
         }
 
         ActiveMode = mode;
+        ReadOnlyMode = readOnlyMode;
         ICommandRegistry registry = DefaultRegistryFactory.Create();
         Router = HotCommandRouter.IsEnabled() ? new HotCommandRouter(registry) : null;
         ToolMap toolMap = BuildToolMap(registry.ListCommands());
@@ -136,8 +145,12 @@ internal static class Program
 
                             string protocolVersion = ResolveProtocolVersion(@params);
                             string instructions = ActiveMode == McpToolMode.Slim
-                                ? "Roslyn-backed C# navigation, mindspace context, method bodies, search, diagnostics, and edits (slim mode: 13 tools). Auto-binds a warm WorkspaceHost daemon; in git worktrees ALWAYS pass workspace_path (worktree root or .slnx/.sln). Call directly without reading schema JSON files unless rejected. Cheat-sheet: roslyn_context({symbol|(file_path,line,column), workspace_path?, max_definition_lines?, brief?}); roslyn_member({symbol|(file_path,(member_name|(line,column))), mode?: member|body, include_line_numbers?, max_chars?, include_edit_target_text?, workspace_path?}) [prefer over ctx.read_window for full method/member bodies zero-disk]; roslyn_search({pattern|patterns?, mode?: literal|regex, syntax_filter?: code|declarations|invocations|identifiers|comments|strings, whole_word?, file_path?, roots?, workspace_path?, max_results?, brief?}); roslyn_diag_snapshot({directory_path?, file_paths?, workspace_path?, include_diagnostics?, severity_filter?: [\"Error\"|\"Warning\"], brief?, require_workspace?}); roslyn_nav_symbol({symbol|(file_path,line,column)|(file_path,symbol_name), include_body?, max_body_lines?, workspace_path?}); roslyn_nav_references({symbol|symbols|(file_path,line,column), workspace_path?, max_results?}); roslyn_nav_invocations({symbol|symbols|(file_path,line,column), workspace_path?, brief?, max_results?}); roslyn_nav_call_hierarchy({symbol|(file_path,line,column), workspace_path?, direction?: incoming|outgoing|both, max_depth?, brief?}); roslyn_nav_implementations({symbol|(file_path,line,column), workspace_path?, max_results?}); roslyn_edit_rename({symbol|(file_path,line,column), new_name, apply?, workspace_path?}); roslyn_edit_transaction({operations, file_path?, expected_sha256?, expected_file_hashes?, apply?, atomic?, include_diagnostics?, workspace_path?}); roslyn_edit_code_fix({file_path, diagnostic_id?, line?, column?, fix_title?, apply?, workspace_path?}); roslyn_run({command_id, input}) for ctx.read_window, ctx.file_outline, edit.change_signature, nav.call_path, analyze.impact_slice, query.batch, workspace.*, daemon.list, daemon.stop."
-                                : "Roslyn-backed C# navigation, diagnostics, and edits. Tool names map from command ids via roslyn_<command_id_with_underscores>. Resource template invocation is available via roslyn://command/{commandId}.";
+                                ? (ReadOnlyMode
+                                    ? "Roslyn-backed C# navigation, mindspace context, method bodies, search, and diagnostics (slim read-only mode: mutating tools disabled). Auto-binds a warm WorkspaceHost daemon; in git worktrees ALWAYS pass workspace_path (worktree root or .slnx/.sln). Call directly without reading schema JSON files unless rejected. Cheat-sheet: roslyn_context({symbol|(file_path,line,column), workspace_path?, max_definition_lines?, brief?}); roslyn_member({symbol|(file_path,(member_name|(line,column))), mode?: member|body, include_line_numbers?, max_chars?, workspace_path?}); roslyn_search({pattern|patterns?, mode?: literal|regex, syntax_filter?: code|declarations|invocations|identifiers|comments|strings, whole_word?, file_path?, roots?, workspace_path?, max_results?, brief?}); roslyn_diag_snapshot({directory_path?, file_paths?, workspace_path?, include_diagnostics?, severity_filter?: [\"Error\"|\"Warning\"], brief?, require_workspace?}); roslyn_nav_symbol; roslyn_nav_references; roslyn_nav_invocations; roslyn_nav_call_hierarchy; roslyn_nav_implementations; roslyn_run({command_id, input}) for read-only commands (ctx.read_window, ctx.file_outline, nav.call_path, analyze.impact_slice, query.batch, workspace.status, daemon.list)."
+                                    : "Roslyn-backed C# navigation, mindspace context, method bodies, search, diagnostics, and edits (slim mode: 13 tools). Auto-binds a warm WorkspaceHost daemon; in git worktrees ALWAYS pass workspace_path (worktree root or .slnx/.sln). Call directly without reading schema JSON files unless rejected. Cheat-sheet: roslyn_context({symbol|(file_path,line,column), workspace_path?, max_definition_lines?, brief?}); roslyn_member({symbol|(file_path,(member_name|(line,column))), mode?: member|body, include_line_numbers?, max_chars?, include_edit_target_text?, workspace_path?}) [prefer over ctx.read_window for full method/member bodies zero-disk]; roslyn_search({pattern|patterns?, mode?: literal|regex, syntax_filter?: code|declarations|invocations|identifiers|comments|strings, whole_word?, file_path?, roots?, workspace_path?, max_results?, brief?}); roslyn_diag_snapshot({directory_path?, file_paths?, workspace_path?, include_diagnostics?, severity_filter?: [\"Error\"|\"Warning\"], brief?, require_workspace?}); roslyn_nav_symbol({symbol|(file_path,line,column)|(file_path,symbol_name), include_body?, max_body_lines?, workspace_path?}); roslyn_nav_references({symbol|symbols|(file_path,line,column), workspace_path?, max_results?}); roslyn_nav_invocations({symbol|symbols|(file_path,line,column), workspace_path?, brief?, max_results?}); roslyn_nav_call_hierarchy({symbol|(file_path,line,column), workspace_path?, direction?: incoming|outgoing|both, max_depth?, brief?}); roslyn_nav_implementations({symbol|(file_path,line,column), workspace_path?, max_results?}); roslyn_edit_rename({symbol|(file_path,line,column), new_name, apply?, workspace_path?}); roslyn_edit_transaction({operations, file_path?, expected_sha256?, expected_file_hashes?, apply?, atomic?, abort_on_new_errors?, include_diagnostics?, workspace_path?}); roslyn_edit_code_fix({file_path, diagnostic_id?, line?, column?, fix_title?, apply?, workspace_path?}); roslyn_run({command_id, input}) for ctx.read_window, ctx.file_outline, edit.apply_refactoring, edit.format_document, edit.change_signature, nav.call_path, analyze.impact_slice, query.batch, workspace.*, daemon.list, daemon.stop.")
+                                : (ReadOnlyMode
+                                    ? "Roslyn-backed C# navigation and diagnostics (read-only mode: mutating tools disabled). Tool names map from command ids via roslyn_<command_id_with_underscores>."
+                                    : "Roslyn-backed C# navigation, diagnostics, and edits. Tool names map from command ids via roslyn_<command_id_with_underscores>. Resource template invocation is available via roslyn://command/{commandId}.");
                             await WriteInitializeResponseAsync(output, idElement, protocolVersion, instructions).ConfigureAwait(false);
                             break;
                         }
@@ -404,10 +417,12 @@ internal static class Program
         return CachedResourceTemplateListResult;
     }
 
-    private static bool TryParseOptions(string[] args, out McpToolMode mode, out bool showHelp, out string? error)
+    private static bool TryParseOptions(string[] args, out McpToolMode mode, out bool readOnlyMode, out bool showHelp, out bool showVersion, out string? error)
     {
         mode = ParseModeFromEnvironment();
+        readOnlyMode = ParseReadOnlyFromEnvironment();
         showHelp = false;
+        showVersion = false;
         error = null;
 
         for (int i = 0; i < args.Length; i++)
@@ -419,12 +434,38 @@ internal static class Program
                 return true;
             }
 
+            if (arg is "--version" or "-v")
+            {
+                showVersion = true;
+                return true;
+            }
+
+            if (string.Equals(arg, "--read-only", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(arg, "--readonly", StringComparison.OrdinalIgnoreCase))
+            {
+                readOnlyMode = true;
+                continue;
+            }
+
             string? value = null;
             int eq = arg.IndexOf('=', StringComparison.Ordinal);
             if (eq >= 0)
             {
                 value = arg[(eq + 1)..];
                 arg = arg[..eq];
+            }
+
+            if (string.Equals(arg, "--read-only", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(arg, "--readonly", StringComparison.OrdinalIgnoreCase))
+            {
+                if (bool.TryParse(value, out bool parsedReadOnly))
+                {
+                    readOnlyMode = parsedReadOnly;
+                    continue;
+                }
+
+                error = $"Unsupported --read-only value '{value}'. Supported values: true, false.";
+                return false;
             }
 
             if (string.Equals(arg, "--mode", StringComparison.OrdinalIgnoreCase))
@@ -449,11 +490,19 @@ internal static class Program
                 continue;
             }
 
-            error = $"Unknown option '{args[i]}'. Usage: RoslynSkills.McpServer [--mode full|slim]";
+            error = $"Unknown option '{args[i]}'. Usage: RoslynSkills.McpServer [--mode full|slim] [--read-only] [--version] [--help]";
             return false;
         }
 
         return true;
+    }
+
+    private static bool ParseReadOnlyFromEnvironment()
+    {
+        string? raw = Environment.GetEnvironmentVariable("ROSLYNSKILLS_MCP_READ_ONLY");
+        return !string.IsNullOrWhiteSpace(raw) &&
+               (string.Equals(raw.Trim(), "true", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(raw.Trim(), "1", StringComparison.Ordinal));
     }
 
     private static McpToolMode ParseModeFromEnvironment()
@@ -484,16 +533,21 @@ internal static class Program
     }
 
     private static string GetServerVersion()
+        => GetServerVersions().DisplayVersion;
+
+    private static (string DisplayVersion, string InformationalVersion) GetServerVersions()
     {
         Assembly assembly = typeof(Program).Assembly;
         string? info = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
         if (!string.IsNullOrWhiteSpace(info))
         {
             int plus = info.IndexOf('+', StringComparison.Ordinal);
-            return plus > 0 ? info[..plus] : info;
+            string display = plus > 0 ? info[..plus] : info;
+            return (display, info);
         }
 
-        return assembly.GetName().Version?.ToString(3) ?? "0.1.6";
+        string fallback = assembly.GetName().Version?.ToString(3) ?? "0.2.0";
+        return (fallback, fallback);
     }
 
     private static async Task HandleToolCallAsync(
@@ -593,10 +647,32 @@ internal static class Program
 
         if (HotCommandRouter.IsDaemonManagementCommand(resolvedCommandId))
         {
+            if (ReadOnlyMode && !string.Equals(resolvedCommandId, "daemon.list", StringComparison.OrdinalIgnoreCase))
+            {
+                await WriteErrorResponseAsync(
+                    output,
+                    idElement,
+                    code: -32600,
+                    message: $"Command '{resolvedCommandId}' is disabled in --read-only mode.",
+                    dataText: null).ConfigureAwait(false);
+                return;
+            }
+
             CommandEnvelope daemonEnvelope = Router is not null
                 ? await Router.RunDaemonManagementCommandAsync(resolvedCommandId, commandInput, CancellationToken.None).ConfigureAwait(false)
                 : await HotCommandRouter.RunDaemonManagementStandaloneAsync(resolvedCommandId, commandInput, CancellationToken.None).ConfigureAwait(false);
             await WriteToolEnvelopeResultAsync(output, idElement, daemonEnvelope).ConfigureAwait(false);
+            return;
+        }
+
+        if (ReadOnlyMode && IsCommandBlockedInReadOnlyMode(registry, resolvedCommandId))
+        {
+            await WriteErrorResponseAsync(
+                output,
+                idElement,
+                code: -32600,
+                message: $"Tool/command '{resolvedCommandId}' is disabled in --read-only mode.",
+                dataText: null).ConfigureAwait(false);
             return;
         }
 
@@ -1021,7 +1097,13 @@ internal static class Program
 
         JsonObject runGeneric = new()
         {
-            ["command_id"] = new JsonObject { ["type"] = "string", ["description"] = "ctx.member_source, ctx.read_window, ctx.file_outline, edit.change_signature, nav.call_path, analyze.impact_slice, query.batch, workspace.*, daemon.list, daemon.stop" },
+            ["command_id"] = new JsonObject
+            {
+                ["type"] = "string",
+                ["description"] = ReadOnlyMode
+                    ? "ctx.read_window, ctx.file_outline, nav.call_path, analyze.impact_slice, query.batch, workspace.status, daemon.list"
+                    : "ctx.member_source, ctx.read_window, ctx.file_outline, edit.apply_refactoring, edit.format_document, edit.change_signature, nav.call_path, analyze.impact_slice, query.batch, workspace.*, daemon.list, daemon.stop",
+            },
             ["input"] = new JsonObject { ["type"] = "object" },
         };
 
@@ -1033,7 +1115,7 @@ internal static class Program
             },
         };
 
-        return new JsonArray
+        JsonArray tools = new()
         {
             SlimTool(
                 "roslyn_search",
@@ -1103,30 +1185,52 @@ internal static class Program
                 "diag.get_workspace_snapshot",
                 ["directory_path", "workspace_path", "file_paths", "mode", "brief", "include_diagnostics", "severity_filter", "max_diagnostics", "require_workspace"],
                 requiredOverride: []),
-            SlimTool(
+        };
+
+        if (!ReadOnlyMode)
+        {
+            tools.Add(SlimTool(
                 "roslyn_edit_rename",
                 "Solution-wide rename by symbol or file/line/col (with XML crefs).",
                 readOnly: false,
                 "edit.rename_symbol",
                 ["symbol", "file_path", "line", "column", "workspace_path", "new_name", "apply", "max_diagnostics"],
-                requiredOverride: ["new_name"]),
-            SlimTool(
+                requiredOverride: ["new_name"]));
+            tools.Add(SlimTool(
                 "roslyn_edit_transaction",
                 "Atomic multi-file edits with SHA-256 preconditions and diagnostics.",
                 readOnly: false,
                 "edit.transaction",
-                ["operations", "file_path", "workspace_path", "expected_sha256", "expected_file_hashes", "apply", "atomic", "include_diagnostics"],
+                ["operations", "file_path", "workspace_path", "expected_sha256", "expected_file_hashes", "apply", "atomic", "abort_on_new_errors", "include_diagnostics"],
                 requiredOverride: ["operations"],
-                allowedNested: txSlimNested),
-            SlimTool(
+                allowedNested: txSlimNested));
+            tools.Add(SlimTool(
                 "roslyn_edit_code_fix",
                 "Discover or apply Roslyn CodeFixProvider fixes.",
                 readOnly: false,
                 "edit.apply_code_fix",
                 ["file_path", "workspace_path", "diagnostic_id", "line", "column", "fix_title", "apply", "max_diagnostics"],
-                requiredOverride: ["file_path"]),
-            SlimRawTool("roslyn_run", "Run any RoslynSkills command by command_id.", readOnly: false, runGeneric, "command_id"),
-        };
+                requiredOverride: ["file_path"]));
+        }
+
+        tools.Add(SlimRawTool(
+            "roslyn_run",
+            ReadOnlyMode ? "Run any read-only RoslynSkills command by command_id." : "Run any RoslynSkills command by command_id.",
+            readOnly: ReadOnlyMode,
+            runGeneric,
+            "command_id"));
+        return tools;
+    }
+
+    private static bool IsCommandBlockedInReadOnlyMode(ICommandRegistry registry, string commandId)
+    {
+        // Fail closed: unknown commands or any command with MutatesState=true are blocked.
+        if (!registry.TryGet(commandId, out IAgentCommand? command) || command is null)
+        {
+            return true;
+        }
+
+        return command.Descriptor.MutatesState;
     }
 
     private static JsonArray BuildToolList(ToolMap toolMap)
@@ -1134,6 +1238,10 @@ internal static class Program
         JsonArray tools = new();
         foreach (ToolBinding binding in toolMap.OrderedBindings)
         {
+            if (ReadOnlyMode && binding.MutatesState)
+            {
+                continue;
+            }
             JsonObject inputSchema = BuildInputSchema(binding);
 
             JsonObject tool = new()

@@ -47,6 +47,8 @@ public static class DefaultRegistryFactory
             new ReplaceMemberBodyCommand(),
             new UpdateUsingsCommand(),
             new ApplyCodeFixCommand(),
+            new ApplyRefactoringCommand(),
+            new FormatDocumentCommand(),
             new CreateFileCommand(),
             new ReplaceTextCommand(),
             new ReplaceInMemberCommand(),

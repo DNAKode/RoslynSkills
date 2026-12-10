@@ -1,6 +1,7 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Text;
 using RoslynSkills.Contracts;
 using System.Text.Json;
 
@@ -49,6 +50,7 @@ public sealed class AddMemberCommand : IAgentCommand
         }
 
         bool apply = InputParsing.GetOptionalBool(input, "apply", defaultValue: true);
+        bool format = InputParsing.GetOptionalBool(input, "format", defaultValue: false);
         int maxDiagnostics = InputParsing.GetOptionalInt(input, "max_diagnostics", defaultValue: 50, minValue: 1, maxValue: 500);
 
         string? typeName = null;
@@ -98,6 +100,22 @@ public sealed class AddMemberCommand : IAgentCommand
 
         SyntaxNode updatedRoot = analysis.Root.ReplaceNode(targetType, updatedType);
         string updatedSource = updatedRoot.ToFullString();
+        if (format)
+        {
+            string lineEnding = analysis.Source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+            int delta = updatedSource.Length - analysis.Source.Length;
+            int spanStart = Math.Clamp(targetType.FullSpan.Start, 0, updatedSource.Length);
+            int spanLength = Math.Clamp(targetType.FullSpan.Length + delta, 0, updatedSource.Length - spanStart);
+            updatedSource = await FormatDocumentCommand.FormatSourceTextAsync(
+                    filePath,
+                    updatedSource,
+                    lineEnding,
+                    new[] { new TextSpan(spanStart, spanLength) },
+                    existingDocument: analysis.Document,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         bool changed = !string.Equals(updatedSource, analysis.Source, StringComparison.Ordinal);
 
         SyntaxTree updatedTree = CSharpSyntaxTree.ParseText(updatedSource, path: filePath, cancellationToken: cancellationToken);

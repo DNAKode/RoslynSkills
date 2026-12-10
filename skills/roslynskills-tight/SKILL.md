@@ -23,7 +23,7 @@ This skill is optimized for low-churn, "just enough Roslyn" workflows.
 
 - **Hybrid routing ("overlay/text first, compound mindspace second, scoped diag third"):**
   - Use `rg` / `read_file` for non-C# files (`.md`, `.slnx`, `.csproj`, `.json`) and quick slices when no daemon is bound (`~66–116 ms`).
-  - Use `roscli` on a bound daemon for C# discovery & edits (`roscli` is the NativeAOT fast client at `~54–71 ms` warm, falling back automatically to managed `roscli-slow` when cold or for lifecycle/help/stdin):
+  - Use `roscli` on a bound daemon for C# discovery & edits (`roscli` is the NativeAOT front door at `~54–71 ms` warm, falling back transparently to `engine/RoslynSkills.Cli.dll` when cold or for lifecycle/help/stdin):
     - **`ctx.symbol_context --symbol Type.Member`** (1-call mindspace: zero-disk def + `file_sha256` + refs + interface-aware callers + callees + impls + file diag in `~64 ms` CLI / `~14 ms` MCP).
     - **`ctx.search_text --syntax-filter code|declarations|invocations --whole-word true`** (zero-disk overlay trigram/token index, `~58 ms` selective, batched `queries`) and **`ctx.read_window`** (zero-disk single/batched windows + `file_sha256`, `0.2 ms` host).
     - `--symbol` / `--symbols` across `nav.*`, `edit.rename_symbol`, `edit.change_signature`, `nav.call_path` (`--source-symbol`/`--target-symbol`), atomic SHA-256 `edit.transaction` / `edit.batch_exact`, and scoped `diag.get_workspace_snapshot --directory-path`.
@@ -31,7 +31,7 @@ This skill is optimized for low-churn, "just enough Roslyn" workflows.
   - Bind the solution once: `roscli workspace.use <MySolution.slnx> --require-solution true` (add `--wait-warmup true` to wait for `warmup_state=complete`), then set `ROSCLI_DAEMON=required`.
   - Redirected stdout emits compact JSON automatically (`--pretty-json` opt-in). Stop only your own daemon (`roscli daemon.stop`) when finished.
 - **Channel choice (MCP vs CLI vs LSP):**
-  - When `roslynskills` MCP (`--mode slim`, `12` tools, `4.8–15.6 ms` warm over a persistent `WorkspaceHost` pipe with auto-bind) is available, call its tools directly using the parameter cheat-sheet in server `instructions` (or project `AGENTS.md`) without spending an extra turn reading individual schema JSON files; pass `workspace_path` in git worktrees. In shell-only loops, default to `roscli` + this skill (`0` per-turn schema tax).
+  - When `roslynskills` MCP (`--mode slim`, `13` tools including `roslyn_member`, `4.8–15.6 ms` warm over a persistent `WorkspaceHost` pipe with auto-bind) is available, call its tools directly using the parameter cheat-sheet in server `instructions` (or project `AGENTS.md`) without spending an extra turn reading individual schema JSON files; pass `workspace_path` in git worktrees. In shell-only loops, default to `roscli` + this skill (`0` per-turn schema tax).
   - Prefer `roscli` / `roslynskills` MCP over C# LSP (`csharp-ls` / `Roslyn LSP`) on multi-project `.slnx` repos: `roscli` fails closed (`--require-workspace true`), resolves `--symbol` directly, captures interface callers (`edges[].implemented_member`), and compiles folder diagnostics in `~104–240 ms`.
 - Default to `stable` commands; use `advanced`/`experimental` commands intentionally (`nav.call_hierarchy`, `diag.get_workspace_snapshot`).
 - Keep Roslyn calls sequential per workspace (avoid parallel `dotnet` locks).
@@ -42,7 +42,7 @@ This skill is optimized for low-churn, "just enough Roslyn" workflows.
 - Treat `workspace_context.mode=ad_hoc` as "not safe enough" for refactors.
 - Command output always puts the payload directly in top-level `Data` (whether via daemon or in-process); check `Transport.mode` (`daemon` vs `in_process`) for routing info.
 - If using Claude Code's `Bash` tool (common even on Windows), always run RoslynSkills as `bash scripts/roscli ...` (no backslashes, do not call `scripts\roscli.cmd`).
-- Never claim you used RoslynSkills unless you actually ran `roscli` / `roscli-slow` / `roslynskills` MCP / `scripts/roscli`; otherwise state the fallback explicitly.
+- Never claim you used RoslynSkills unless you actually ran `roscli` / `roslynskills` MCP / `scripts/roscli`; otherwise state the fallback explicitly.
 - For high-call loops without NativeAOT `roscli` on PATH, use cached published wrappers (`ROSCLI_USE_PUBLISHED=1`); after editing roscli itself, force one refresh (`ROSCLI_REFRESH_PUBLISHED=1`).
 
 ## Start (2 commands)

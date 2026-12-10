@@ -219,3 +219,33 @@ Implementation status (2026-02-24):
 Research relevance:
 - This is a concrete example of treatment overhead coming from command-shape friction rather than model reasoning alone.
 
+## Sibling Semantic-First Project: Kent Beck's SmalltalkGenie (2026-12-06)
+
+Primary reference:
+
+- `https://github.com/KentBeck/SmalltalkGenie` (inspected at commit `5f12d2e`, MIT license; originally extracted from Kent Beck's Arlo Smalltalk project — see commit `32bc644`)
+
+### Shared Thesis, Contrasting Worlds
+
+`SmalltalkGenie` embeds a native JSON-RPC MCP server (`GenieServer`, over HTTP on `127.0.0.1:8087/mcp`, zero bridge process) directly inside a live Pharo Smalltalk image. Both projects start from the same premise—flat text manipulation is a poor interface for coding agents—but solve it in opposite environments:
+
+- **SmalltalkGenie (live image as source of truth):** code, ASTs, compiler, SUnit test runner, and Pharo's Refactoring Browser (`RB*`/`Re*`) all live in one persistent image; Tonel files in `src/` are only a git export. Exposes **73 MCP tools** (`27` core read/write/test/save/eval + `23` variable refactorings + `23` method refactorings), `~23.9 KB` (`~6.0K` tokens/turn) in `tools/list`.
+- **RoslynSkills (file/Git repo + hot compiler daemon):** files on disk and Git worktrees remain authoritative; `WorkspaceHost` maintains a live incremental Roslyn compilation + `WorkspaceOverlayIndex` with watcher-barrier freshness, NativeAOT `roscli` (`0` per-turn schema tax, `~54–71 ms` warm), and `--mode slim` MCP (`12` tools, `~6.0 KB` / `~1.5K` tokens/turn).
+
+### What RoslynSkills Can Learn from SmalltalkGenie
+
+1. **Broad semantic refactoring catalog:** SmalltalkGenie wraps 48 Refactoring Browser transformations (extract method/occurrences/to-component/setUp, inline method/senders/param/temp, move method across classes/sides, pull-up/push-down, protect/merge variable). Roslyn already ships internal/MEF `CodeRefactoringProvider`s and syntax/semantic rewriters; exposing a bounded, high-value subset (e.g. extract method, inline, move member, encapsulate field) would narrow our edit-vs-refactor gap.
+2. **Test-gated atomic persistence:** `save_image { test_package }` refuses to persist unless the specified test suite passes. A RoslynSkills equivalent (e.g. diagnostics- or test-gated `session.commit` / `edit.transaction --verify-diagnostics`) fits naturally into safe agent loops.
+3. **Auto-formatting on structured edits:** `define_method` pretty-prints via `RBParser` before compiling (falling back to raw source on parse error so syntax diagnostics surface cleanly). An optional Roslyn formatter pass on `edit.replace_member_body` / `edit.create_file` reduces formatting drift.
+4. **Craft-oriented skills & multi-agent project scaffolding:** Alongside tool mechanics, SmalltalkGenie ships design/craft skills (`pharo-tdd`, `pharo-refactor`, `representation-envy-refactor`) and `scripts/genie-init` (generating `.genie/project.ston` `#ownedPackages` boundaries plus non-destructive marked pointer blocks for `AGENTS.md`/`CLAUDE.md`/`GEMINI.md`).
+5. **Fail-closed read-only tool allowlist:** `dangerousToolNames` derives from `allMcpToolSpecs reject: readOnlyToolNames`, so newly added mutating tools fail closed automatically in read-only/auditor modes.
+
+### Ideas RoslynSkills Can Contribute Back to SmalltalkGenie
+
+1. **Slim MCP mode / tool-surface budgeting:** Expanding from 27 core tools (`~7.0 KB` / `~1.7K` tok) to 73 tools (`~23.9 KB` / `~6.0K` tok/turn) mirrors the exact `tools/list` bloat RoslynSkills hit before `--mode slim` (`93.3%` reduction). A configurable tool profile (`core` vs `full`) or grouped `refactor_method`/`refactor_variable` facade + `InitializeResult.instructions` cheat-sheet would preserve token efficiency as class refactorings are added.
+2. **Snippet/AST anchoring + dry-run preview for refactorings:** 11 interval-based refactorings currently require raw 1-based character `start`/`stop` offsets, which LLMs miscount easily; accepting `source_snippet` (or AST node match) and optional `apply: false` diff previews reduces retry churn.
+3. **Bounded/package-scoped reads & 1-call mindspace:** Unbounded `search_references` across the full Pharo image can dump thousands of hits on common selectors; adding `package_scope` / `owned_packages_only`, `max_results`, `brief`, and a compound `get_method_context` (source + implementors + senders) cuts discovery round-trips and tokens.
+4. **Return post-edit source & affected selectors from mutations:** Eliminates the mandatory post-mutation `get_method_source` read-back round-trip currently required by `CLAUDE.md`.
+5. **Immediate repo hygiene/fixes observed at `5f12d2e`:** reconcile `exposeDebugErrors` default `false` with `CLAUDE.md`'s stack-trace debugging guidance, update `README.md` (tool count `26 -> 73` and fail-closed allowlist description) and `.codex/config.toml` (missing the 23 method-refactoring entries), and resolve Issue #1 (empty-body `ZnResponse` framing on Pharo 15 / GT 13.1).
+
+

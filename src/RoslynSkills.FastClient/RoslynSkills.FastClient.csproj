@@ -1,10 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!--
-    Thin native client for the warm WorkspaceHost daemon (<c>roscli</c>). It does one thing: connect to the per-repository
-    daemon pipe, send the raw argument vector as a `cli/run` request and print the host's stdout, saving the ~0.2-0.7 s
-    .NET startup of <c>roscli-slow</c> on every warm query. Anything it cannot serve (no daemon, lifecycle verbs, stdin
-    input, any error) runs <c>roscli-slow</c> (the full managed CLI) instead.
+    Thin native front door for `roscli`. Connects to the per-repository WorkspaceHost daemon pipe, sends the raw
+    argument vector as a `cli/run` request and prints the host's stdout (~55 ms warm), skipping the .NET startup of
+    the managed CLI engine on every warm query. Anything it cannot serve (no daemon, lifecycle verbs, stdin input,
+    or any error) falls back transparently to the managed engine (`../engine/RoslynSkills.Cli.dll` or `ROSCLI_FULL_PATH`).
     Publish with: dotnet publish -c Release -r win-x64 -p:PublishAot=true
   -->
   <PropertyGroup>

@@ -79,15 +79,14 @@ New-Item -ItemType Directory -Force -Path $OutputRoot | Out-Null
 $OutputRoot = (Resolve-Path $OutputRoot).Path
 
 $bundleRoot = Join-Path $OutputRoot "roslynskills-bundle"
-$cliPublishDir = Join-Path $bundleRoot "cli"
+$enginePublishDir = Join-Path $bundleRoot "engine"
 $xmlCliPublishDir = Join-Path $bundleRoot "xmlcli"
-$mcpPublishDir = Join-Path $bundleRoot "mcp"
 $transportPublishDir = Join-Path $bundleRoot "transport"
 $binDir = Join-Path $bundleRoot "bin"
 $skillDir = Join-Path $bundleRoot "skills\roslynskills-research"
 $tightSkillDir = Join-Path $bundleRoot "skills\roslynskills-tight"
 
-foreach ($path in @($bundleRoot, $cliPublishDir, $xmlCliPublishDir, $mcpPublishDir, $transportPublishDir, $binDir, $skillDir, $tightSkillDir)) {
+foreach ($path in @($bundleRoot, $enginePublishDir, $xmlCliPublishDir, $transportPublishDir, $binDir, $skillDir, $tightSkillDir)) {
     New-Item -ItemType Directory -Force -Path $path | Out-Null
 }
 
@@ -110,9 +109,8 @@ if (-not $SkipTests) {
 
 & (Join-Path $repoRoot "scripts\\skills\\Validate-Skills.ps1")
 
-Invoke-Dotnet -WorkingDirectory $repoRoot -Arguments @("publish", $cliProjectPath, "-c", $Configuration, "-o", $cliPublishDir, "--nologo", "-p:Version=$normalizedVersion")
+Invoke-Dotnet -WorkingDirectory $repoRoot -Arguments @("publish", $mcpProjectPath, "-c", $Configuration, "-o", $enginePublishDir, "--nologo", "-p:Version=$normalizedVersion")
 Invoke-Dotnet -WorkingDirectory $repoRoot -Arguments @("publish", $xmlCliProjectPath, "-c", $Configuration, "-o", $xmlCliPublishDir, "--nologo", "-p:Version=$normalizedVersion")
-Invoke-Dotnet -WorkingDirectory $repoRoot -Arguments @("publish", $mcpProjectPath, "-c", $Configuration, "-o", $mcpPublishDir, "--nologo", "-p:Version=$normalizedVersion")
 Invoke-Dotnet -WorkingDirectory $repoRoot -Arguments @("publish", $transportProjectPath, "-c", $Configuration, "-o", $transportPublishDir, "--nologo", "-p:Version=$normalizedVersion")
 
 Invoke-Dotnet -WorkingDirectory $repoRoot -Arguments @(
@@ -138,7 +136,7 @@ $roscliCmd = @"
 @echo off
 setlocal
 set "SCRIPT_DIR=%~dp0"
-set "CLI_DLL=%SCRIPT_DIR%..\cli\RoslynSkills.Cli.dll"
+set "CLI_DLL=%SCRIPT_DIR%..\engine\RoslynSkills.Cli.dll"
 dotnet "%CLI_DLL%" %*
 set "EXIT_CODE=%ERRORLEVEL%"
 endlocal & exit /b %EXIT_CODE%
@@ -148,7 +146,7 @@ $roscliSh = @'
 #!/usr/bin/env bash
 set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-dotnet "$script_dir/../cli/RoslynSkills.Cli.dll" "$@"
+dotnet "$script_dir/../engine/RoslynSkills.Cli.dll" "$@"
 '@
 
 $xmlcliCmd = @"
@@ -172,8 +170,12 @@ $mcpCmd = @"
 @echo off
 setlocal
 set "SCRIPT_DIR=%~dp0"
-set "MCP_DLL=%SCRIPT_DIR%..\mcp\RoslynSkills.McpServer.dll"
-dotnet "%MCP_DLL%" %*
+set "MCP_DLL=%SCRIPT_DIR%..\engine\RoslynSkills.McpServer.dll"
+if "%~1"=="" (
+    dotnet "%MCP_DLL%" --mode slim
+) else (
+    dotnet "%MCP_DLL%" %*
+)
 set "EXIT_CODE=%ERRORLEVEL%"
 endlocal & exit /b %EXIT_CODE%
 "@
@@ -182,7 +184,11 @@ $mcpSh = @'
 #!/usr/bin/env bash
 set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-dotnet "$script_dir/../mcp/RoslynSkills.McpServer.dll" "$@"
+if [[ $# -eq 0 ]]; then
+  dotnet "$script_dir/../engine/RoslynSkills.McpServer.dll" --mode slim
+else
+  dotnet "$script_dir/../engine/RoslynSkills.McpServer.dll" "$@"
+fi
 '@
 
 $transportCmd = @"
@@ -246,14 +252,13 @@ $bundleReadme = @"
 Version: $normalizedVersion
 
 Contents:
-- cli/: published RoslynSkills CLI tool package
+- engine/: shared managed runtime (RoslynSkills.McpServer.dll + RoslynSkills.Cli.dll + RoslynSkills.WorkspaceHost.dll)
 - xmlcli/: published XmlSkills CLI tool package
-- mcp/: published Roslyn MCP server
 - transport/: published persistent transport server
 - bin/: launchers
   - roscli(.cmd)
   - xmlcli(.cmd)
-  - roslyn-mcp(.cmd)
+  - roslyn-mcp(.cmd) (defaults to --mode slim when invoked with no arguments)
   - roslyn-transport(.cmd)
 - PIT_OF_SUCCESS.md
 - skills/roslynskills-research/SKILL.md

@@ -60,6 +60,7 @@ public sealed class ReplaceMemberBodyCommand : IAgentCommand
         }
 
         bool apply = InputParsing.GetOptionalBool(input, "apply", defaultValue: true);
+        bool format = InputParsing.GetOptionalBool(input, "format", defaultValue: false);
         int maxDiagnostics = InputParsing.GetOptionalInt(input, "max_diagnostics", defaultValue: 50, minValue: 1, maxValue: 500);
 
         string source = await File.ReadAllTextAsync(filePath, cancellationToken).ConfigureAwait(false);
@@ -111,6 +112,21 @@ public sealed class ReplaceMemberBodyCommand : IAgentCommand
 
         SyntaxNode newRoot = root.ReplaceNode(method, updatedMethod);
         string updatedSource = newRoot.ToFullString();
+        if (format)
+        {
+            string lineEnding = source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+            int formattedSpanLength = Math.Clamp(updatedMethod.FullSpan.Length, 0, Math.Max(0, updatedSource.Length - method.FullSpan.Start));
+            TextSpan formatSpan = new(method.FullSpan.Start, formattedSpanLength);
+            updatedSource = await FormatDocumentCommand.FormatSourceTextAsync(
+                    filePath,
+                    updatedSource,
+                    lineEnding,
+                    new[] { formatSpan },
+                    existingDocument: null,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         bool changed = !string.Equals(source, updatedSource, StringComparison.Ordinal);
 
         SyntaxTree updatedTree = CSharpSyntaxTree.ParseText(updatedSource, path: filePath, cancellationToken: cancellationToken);

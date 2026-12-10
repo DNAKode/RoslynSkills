@@ -80,6 +80,7 @@ public sealed class CreateFileCommand : IAgentCommand
             : string.Empty;
 
         bool apply = InputParsing.GetOptionalBool(input, "apply", defaultValue: true);
+        bool format = InputParsing.GetOptionalBool(input, "format", defaultValue: false);
         bool overwrite = InputParsing.GetOptionalBool(input, "overwrite", defaultValue: false);
         bool createDirectories = InputParsing.GetOptionalBool(input, "create_directories", defaultValue: true);
         bool includeDiagnostics = InputParsing.GetOptionalBool(input, "include_diagnostics", defaultValue: true);
@@ -93,6 +94,21 @@ public sealed class CreateFileCommand : IAgentCommand
             ? await EditFileText.ReadAsync(filePath, cancellationToken).ConfigureAwait(false)
             : null;
         Encoding targetEncoding = existingSnapshot?.Encoding ?? EditFileText.Utf8NoBom;
+
+        if (format && IsCSharpFile(filePath) && !string.IsNullOrWhiteSpace(content))
+        {
+            string lineEnding = content.Contains("\r\n", StringComparison.Ordinal)
+                ? "\r\n"
+                : existingSnapshot?.LineEnding ?? Environment.NewLine;
+            content = await FormatDocumentCommand.FormatSourceTextAsync(
+                    filePath,
+                    content,
+                    lineEnding,
+                    spans: null,
+                    existingDocument: null,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         bool changed = !existedBefore || !string.Equals(existingSnapshot?.Text, content, StringComparison.Ordinal);
         bool wroteFile = false;

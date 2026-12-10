@@ -1,6 +1,7 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.FindSymbols;
 using RoslynSkills.Contracts;
 using System.Text.Json;
 
@@ -148,8 +149,123 @@ public sealed class ImpactSliceCommand : IAgentCommand
         // Usages can live in any project that depends on the anchor's project, not only in the anchor file's compilation.
         SearchScope scope = await SolutionSearchScope.ResolveAsync(analysis, anchorSymbol, includeGenerated: true, cancellationToken).ConfigureAwait(false);
         string? searchName = SolutionSearchScope.GetSearchName(anchorSymbol);
+        Solution? solution = analysis.Document?.Project.Solution;
 
-        if (includeReferences || includeCallers || includeOverrides || includeImplementations)
+        if (solution is not null)
+        {
+            if (includeReferences && references.Count < maxReferences)
+            {
+                (List<FindReferencesCommand.ReferenceMatch> refMatches, _) = await FindReferencesCommand
+                    .FindSolutionReferencesAsync(
+                        solution,
+                        anchorSymbol,
+                        includeDeclaration: false,
+                        includeGenerated: true,
+                        contextLines: 0,
+                        maxResults: maxReferences,
+                        cancellationToken)
+                    .ConfigureAwait(false);
+                foreach (FindReferencesCommand.ReferenceMatch match in refMatches)
+                {
+                    if (references.Count >= maxReferences)
+                    {
+                        break;
+                    }
+
+                    references.Add(new ImpactReference(
+                        file_path: match.file_path,
+                        line: match.line,
+                        column: match.column,
+                        symbol_display: anchorSymbol.ToDisplayString()));
+                }
+            }
+
+            if (includeCallers && anchorSymbol is IMethodSymbol && callers.Count < maxCallers)
+            {
+                ISymbol normalizedAnchor = CallHierarchyCommand.NormalizeGraphSymbol(anchorSymbol);
+                CallHierarchyCommand.CallGraph graph = CallHierarchyCommand.CallGraph.Create(
+                    scope,
+                    includeObjectCreations: true,
+                    includeExternal: false,
+                    contextLines: 0,
+                    brief: true);
+                string anchorId = graph.GetOrAddNode(normalizedAnchor).symbol_id;
+                IReadOnlyList<CallHierarchyCommand.CallHierarchyEdge> incoming = graph.GetIncomingEdges(anchorId, cancellationToken);
+                foreach (CallHierarchyCommand.CallHierarchyEdge edge in incoming)
+                {
+                    if (callers.Count >= maxCallers)
+                    {
+                        break;
+                    }
+
+                    graph.nodesById.TryGetValue(edge.from_symbol_id, out CallHierarchyCommand.CallHierarchyNode? callerNode);
+                    callers.Add(new ImpactCaller(
+                        caller_symbol: callerNode?.symbol_display ?? edge.from_symbol_id,
+                        file_path: edge.file_path,
+                        line: edge.line,
+                        column: edge.column));
+                }
+            }
+
+            if (includeOverrides && overrides.Count < maxRelated && anchorSymbol is IMethodSymbol or IPropertySymbol or IEventSymbol)
+            {
+                IEnumerable<ISymbol> foundOverrides = await SymbolFinder
+                    .FindOverridesAsync(anchorSymbol, solution, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                foreach (ISymbol ov in foundOverrides)
+                {
+                    if (overrides.Count >= maxRelated)
+                    {
+                        break;
+                    }
+
+                    Location? loc = ov.Locations.FirstOrDefault(l => l.IsInSource && l.SourceTree is not null && !string.IsNullOrWhiteSpace(l.SourceTree.FilePath));
+                    if (loc is null)
+                    {
+                        continue;
+                    }
+
+                    FileLinePositionSpan lineSpan = loc.GetLineSpan();
+                    overrides.Add(new ImpactRelatedSymbol(
+                        symbol_display: ov.ToDisplayString(),
+                        file_path: Path.GetFullPath(loc.SourceTree!.FilePath),
+                        line: lineSpan.StartLinePosition.Line + 1,
+                        column: lineSpan.StartLinePosition.Character + 1));
+                }
+            }
+
+            if (includeImplementations && implementations.Count < maxRelated &&
+                (anchorSymbol is INamedTypeSymbol { TypeKind: TypeKind.Interface } ||
+                 anchorSymbol.ContainingType?.TypeKind == TypeKind.Interface ||
+                 anchorSymbol.IsAbstract ||
+                 anchorSymbol.IsVirtual))
+            {
+                IEnumerable<ISymbol> foundImpls = await SymbolFinder
+                    .FindImplementationsAsync(anchorSymbol, solution, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                foreach (ISymbol impl in foundImpls)
+                {
+                    if (implementations.Count >= maxRelated)
+                    {
+                        break;
+                    }
+
+                    Location? loc = impl.Locations.FirstOrDefault(l => l.IsInSource && l.SourceTree is not null && !string.IsNullOrWhiteSpace(l.SourceTree.FilePath));
+                    if (loc is null)
+                    {
+                        continue;
+                    }
+
+                    FileLinePositionSpan lineSpan = loc.GetLineSpan();
+                    implementations.Add(new ImpactRelatedSymbol(
+                        symbol_display: impl.ToDisplayString(),
+                        file_path: Path.GetFullPath(loc.SourceTree!.FilePath),
+                        line: lineSpan.StartLinePosition.Line + 1,
+                        column: lineSpan.StartLinePosition.Character + 1));
+                }
+            }
+        }
+        else if (includeReferences || includeCallers || includeOverrides || includeImplementations)
         {
             foreach (SearchUnit unit in scope.Units)
             {
@@ -171,6 +287,13 @@ public sealed class ImpactSliceCommand : IAgentCommand
                         if (references.Count >= maxReferences)
                         {
                             break;
+                        }
+
+                        if (!string.IsNullOrEmpty(searchName) &&
+                            node is IdentifierNameSyntax idNode &&
+                            !string.Equals(idNode.Identifier.ValueText, searchName, StringComparison.Ordinal))
+                        {
+                            continue;
                         }
 
                         ISymbol? resolved = semanticModel.GetSymbolInfo(node, cancellationToken).Symbol
