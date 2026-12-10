@@ -232,7 +232,7 @@ public sealed class Pass5CliAndMcpTests
                 }
             }
 
-            // 2. Slim mode: 13 tools within < 8 KB, auto-binds on roslyn_context, serves roslyn_member, roslyn_search & SHA-256 tx.
+            // 2. Slim mode: 15 tools within < 8 KB, auto-binds on roslyn_context, serves roslyn_member, roslyn_search, refactor/signature & SHA-256 tx.
             using Process slimMcp = StartMcpProcess(mcpDll, root, "--mode", "slim");
             try
             {
@@ -241,7 +241,7 @@ public sealed class Pass5CliAndMcpTests
                 using (listResp)
                 {
                     JsonElement tools = listResp.RootElement.GetProperty("result").GetProperty("tools");
-                    Assert.Equal(13, tools.GetArrayLength());
+                    Assert.Equal(15, tools.GetArrayLength());
                     Assert.True(listBytes < 8192, $"Slim tools/list must be < 8192 bytes, got {listBytes} bytes.");
                 }
 
@@ -300,6 +300,30 @@ public sealed class Pass5CliAndMcpTests
                 {
                     JsonElement structured = renameResp.RootElement.GetProperty("result").GetProperty("structuredContent");
                     Assert.True(structured.GetProperty("ok").GetBoolean(), renameResp.RootElement.GetRawText());
+                }
+
+                // Third-b call: roslyn_edit_signature by symbol (dry-run).
+                using (JsonDocument sigResp = await SendMcpAsync(slimMcp, 51, "tools/call", new
+                {
+                    name = "roslyn_edit_signature",
+                    arguments = new { symbol = "Lib.Service.Leaf", parameters = "int delta = 0", apply = false },
+                }))
+                {
+                    JsonElement structured = sigResp.RootElement.GetProperty("result").GetProperty("structuredContent");
+                    Assert.True(structured.GetProperty("ok").GetBoolean(), sigResp.RootElement.GetRawText());
+                    Assert.Equal("edit.change_signature", structured.GetProperty("commandId").GetString());
+                }
+
+                // Third-c call: roslyn_edit_refactor discovery (apply=false).
+                using (JsonDocument refResp = await SendMcpAsync(slimMcp, 52, "tools/call", new
+                {
+                    name = "roslyn_edit_refactor",
+                    arguments = new { file_path = "Lib/Service.cs", selection_text = "return 1;", apply = false },
+                }))
+                {
+                    JsonElement structured = refResp.RootElement.GetProperty("result").GetProperty("structuredContent");
+                    Assert.True(structured.GetProperty("ok").GetBoolean(), refResp.RootElement.GetRawText());
+                    Assert.Equal("edit.apply_refactoring", structured.GetProperty("commandId").GetString());
                 }
 
                 // Fourth call: roslyn_edit_transaction with wrong expected_sha256 fails closed.

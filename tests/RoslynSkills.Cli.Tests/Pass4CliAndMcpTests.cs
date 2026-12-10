@@ -152,12 +152,12 @@ public sealed class Pass4CliAndMcpTests
                     Assert.Contains("slim mode", instructions, StringComparison.OrdinalIgnoreCase);
                 }
 
-                // Check tools/list: 13 slim tools (Pass 9 adds roslyn_member), complete schemas, < 8 KB total.
+                // Check tools/list: 15 slim tools (adds roslyn_edit_signature & roslyn_edit_refactor), complete schemas, < 8 KB total.
                 (JsonDocument listResp, int listBytes) = await SendMcpWithSizeAsync(mcp, 2, "tools/list", new { });
                 using (listResp)
                 {
                     JsonElement tools = listResp.RootElement.GetProperty("result").GetProperty("tools");
-                    Assert.Equal(13, tools.GetArrayLength());
+                    Assert.Equal(15, tools.GetArrayLength());
 
                     HashSet<string> expectedNames = new(StringComparer.Ordinal)
                     {
@@ -171,6 +171,8 @@ public sealed class Pass4CliAndMcpTests
                         "roslyn_nav_implementations",
                         "roslyn_diag_snapshot",
                         "roslyn_edit_rename",
+                        "roslyn_edit_signature",
+                        "roslyn_edit_refactor",
                         "roslyn_edit_transaction",
                         "roslyn_edit_code_fix",
                         "roslyn_run",

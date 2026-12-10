@@ -36,7 +36,7 @@ public sealed class Pass6McpMultiWorktreeTests
                 using (listResp)
                 {
                     JsonElement tools = listResp.RootElement.GetProperty("result").GetProperty("tools");
-                    Assert.Equal(13, tools.GetArrayLength());
+                    Assert.Equal(15, tools.GetArrayLength());
                     Assert.True(listBytes < 8192, $"Slim tools/list must stay < 8192 bytes, got {listBytes} bytes.");
 
                     int workspacePathToolCount = 0;
@@ -56,7 +56,7 @@ public sealed class Pass6McpMultiWorktreeTests
                         workspacePathToolCount++;
                     }
 
-                    Assert.Equal(12, workspacePathToolCount);
+                    Assert.Equal(14, workspacePathToolCount);
                 }
             }
             finally
