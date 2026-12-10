@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
@@ -29,7 +30,7 @@ internal static class Program
                     return exitCode.Value;
                 }
             }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or TimeoutException or InvalidOperationException)
+            catch (Exception ex) when (ex is IOException or SocketException or UnauthorizedAccessException or JsonException or TimeoutException or InvalidOperationException or OperationCanceledException)
             {
                 // Fall through to the full CLI; a thin client never fails a call the full CLI could serve.
             }
@@ -80,38 +81,39 @@ internal static class Program
             return null;
         }
 
-        string pipeName;
+        string? transport;
+        string? pipeName;
+        string? socketPath;
         string? authToken;
         using (JsonDocument manifest = JsonDocument.Parse(File.ReadAllBytes(manifestPath)))
         {
             JsonElement root = manifest.RootElement;
-            if (!root.TryGetProperty("PipeName", out JsonElement pipeElement) ||
-                pipeElement.ValueKind != JsonValueKind.String ||
-                string.IsNullOrWhiteSpace(pipeElement.GetString()))
-            {
-                return null;
-            }
-
-            pipeName = pipeElement.GetString()!;
+            transport = root.TryGetProperty("Transport", out JsonElement transportElement) && transportElement.ValueKind == JsonValueKind.String
+                ? transportElement.GetString()
+                : null;
+            pipeName = root.TryGetProperty("PipeName", out JsonElement pipeElement) && pipeElement.ValueKind == JsonValueKind.String
+                ? pipeElement.GetString()
+                : null;
+            socketPath = root.TryGetProperty("SocketPath", out JsonElement socketElement) && socketElement.ValueKind == JsonValueKind.String
+                ? socketElement.GetString()
+                : null;
             authToken = root.TryGetProperty("AuthToken", out JsonElement tokenElement) && tokenElement.ValueKind == JsonValueKind.String
                 ? tokenElement.GetString()
                 : null;
         }
 
-        if (OperatingSystem.IsWindows() && !File.Exists(@"\\.\pipe\" + pipeName))
+        using Stream? stream = OpenDaemonStream(transport, pipeName, socketPath);
+        if (stream is null)
         {
             return null;
         }
 
-        using NamedPipeClientStream pipe = new(".", pipeName, PipeDirection.InOut, PipeOptions.None);
-        pipe.Connect(ConnectTimeoutMs);
-
-        using (StreamWriter writer = new(pipe, Utf8NoBom, bufferSize: 4096, leaveOpen: true) { AutoFlush = true })
+        using (StreamWriter writer = new(stream, Utf8NoBom, bufferSize: 4096, leaveOpen: true) { AutoFlush = true })
         {
             writer.WriteLine(BuildRequest(args, workingDirectory, authToken));
         }
 
-        using StreamReader reader = new(pipe, Utf8NoBom, detectEncodingFromByteOrderMarks: false, bufferSize: 65536, leaveOpen: true);
+        using StreamReader reader = new(stream, Utf8NoBom, detectEncodingFromByteOrderMarks: false, bufferSize: 65536, leaveOpen: true);
         string? responseLine = reader.ReadLine();
         if (string.IsNullOrWhiteSpace(responseLine))
         {
@@ -135,6 +137,54 @@ internal static class Program
         output.Write(bytes, 0, bytes.Length);
         output.Flush();
         return exitCodeElement.GetInt32();
+    }
+
+    private static Stream? OpenDaemonStream(string? transport, string? pipeName, string? socketPath)
+    {
+        bool preferUnixSocket = string.Equals(transport, "unix-socket", StringComparison.OrdinalIgnoreCase) ||
+                                (string.IsNullOrWhiteSpace(pipeName) && !string.IsNullOrWhiteSpace(socketPath));
+        if (preferUnixSocket)
+        {
+            if (string.IsNullOrWhiteSpace(socketPath) || !Path.Exists(socketPath))
+            {
+                return null;
+            }
+
+            Socket socket = new(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            try
+            {
+                using CancellationTokenSource connectCts = new(ConnectTimeoutMs);
+                socket.ConnectAsync(new UnixDomainSocketEndPoint(socketPath), connectCts.Token).AsTask().GetAwaiter().GetResult();
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(pipeName))
+        {
+            return null;
+        }
+
+        if (OperatingSystem.IsWindows() && !File.Exists(@"\\.\pipe\" + pipeName))
+        {
+            return null;
+        }
+
+        NamedPipeClientStream pipe = new(".", pipeName, PipeDirection.InOut, PipeOptions.None);
+        try
+        {
+            pipe.Connect(ConnectTimeoutMs);
+            return pipe;
+        }
+        catch
+        {
+            pipe.Dispose();
+            throw;
+        }
     }
 
     private static string BuildRequest(string[] args, string workingDirectory, string? authToken)

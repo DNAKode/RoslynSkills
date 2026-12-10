@@ -1453,9 +1453,59 @@ public sealed class SearchTextCommand : IAgentCommand
                 continue;
             }
 
-            foreach (string file in Directory.EnumerateFiles(scope.path, "*", SearchOption.AllDirectories))
+            foreach (string file in EnumerateFilesBreadthFirst(scope.path))
             {
                 yield return (scope, file, null);
+            }
+        }
+    }
+
+    private static IEnumerable<string> EnumerateFilesBreadthFirst(string rootDirectory)
+    {
+        Queue<string> pending = new();
+        pending.Enqueue(rootDirectory);
+        while (pending.Count > 0)
+        {
+            string current = pending.Dequeue();
+
+            string[] files;
+            try
+            {
+                files = Directory.GetFiles(current);
+            }
+            catch (IOException)
+            {
+                continue;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                continue;
+            }
+
+            Array.Sort(files, (left, right) => PathComparer.Compare(Path.GetFileName(left), Path.GetFileName(right)));
+            foreach (string file in files)
+            {
+                yield return file;
+            }
+
+            string[] subdirectories;
+            try
+            {
+                subdirectories = Directory.GetDirectories(current);
+            }
+            catch (IOException)
+            {
+                continue;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                continue;
+            }
+
+            Array.Sort(subdirectories, (left, right) => PathComparer.Compare(Path.GetFileName(left), Path.GetFileName(right)));
+            foreach (string subdirectory in subdirectories)
+            {
+                pending.Enqueue(subdirectory);
             }
         }
     }
