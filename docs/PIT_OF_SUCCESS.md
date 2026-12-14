@@ -1,7 +1,7 @@
 # RoslynSkills Pit Of Success
 
-Date: 2026-11-26  
-Status: active onboarding contract (`0.1.6-preview.33`; empirical comparison in [ROSLYN_HARNESS_INTEGRATION_REPORT.md](ROSLYN_HARNESS_INTEGRATION_REPORT.md))
+Date: 2026-12-14  
+Status: active onboarding contract (`main` / `mcp-p14`; empirical comparison in [ROSLYN_HARNESS_INTEGRATION_REPORT.md](ROSLYN_HARNESS_INTEGRATION_REPORT.md))
 
 ## Principle
 
@@ -23,7 +23,7 @@ Measured against the 33-project `CalcDb.slnx` solution (`0.1.6-preview.33`; see 
 | **Built-in `rg` + `read_file`** | Non-C# files (`.md`, `.slnx`, `.csproj`, `.json`), raw error codes/docs, or quick slices when no daemon is bound | `~66–116 ms`; `0` schema/warmup tax | Do not grep common/overloaded C# names (`Execute` `50K` tok, `Kind` `23K` tok) or infer interface callers by text. |
 | **`roscli` (NativeAOT) + `WorkspaceHost` + Overlay Index** | **Default C# semantic & overlay lane:** `ctx.symbol_context --symbol` (1-call mindspace), `ctx.search_text --syntax-filter code\|declarations\|invocations` (zero-disk trigram/token overlay + batched `queries`), `ctx.read_window` (zero-disk + SHA-256 + batched `windows`), `--symbol`/`--symbols` `nav.*`, `--symbol` `edit.rename_symbol`/`edit.change_signature`, atomic SHA-256 `edit.transaction`, scoped `diag.get_workspace_snapshot` | **`~54–71 ms`** wall (`0.2–17 ms` host exec; `58 ms` overlay search beats `rg` `95 ms`!); compact JSON on redirected stdout (`--pretty-json` opt-in); `0` per-turn schema tax | Bind once (`workspace.use <slnx> --require-solution true`; add `--wait-warmup true` when deterministic warm latency matters), set `ROSCLI_DAEMON=required`, and stop only your own daemon (`daemon.stop`) at closeout. |
 | **Managed `engine/RoslynSkills.Cli.dll` + `WorkspaceHost`** | Internal managed fallback invoked automatically by `roscli` when cold or for lifecycle/help/`--input-stdin` commands | `~365–465 ms` warm (`~330 ms` CLR spawn) | Internal engine — invoke via `roscli`, never directly unless debugging. |
-| **`RoslynSkills.McpServer --mode slim`** | Stdio MCP environments | Direct persistent `WorkspaceHost` pipe (`auto-bind` on first workspace call); **`4.8–15.6 ms` warm** (`roslyn_search` `6.6 ms`, `roslyn_context` `13.3–15.6 ms`, `ctx.read_window` `4.8 ms`); **`< 8 KB` (`~1.7K` tok/turn)** across `13` descriptor-driven tools (including `roslyn_member`) + inline parameter cheat-sheet in `instructions` (no schema-read turn needed) | Use `--mode slim` instead of `--mode full` (`61` complete-schema tools, `90.5 KB`); pass `workspace_path` in git worktrees. |
+| **`RoslynSkills.McpServer --mode slim`** | Stdio MCP environments | Direct pooled persistent `WorkspaceHost` pipes (`8` per repo, `auto-bind` on first workspace call); **`5–15 ms` warm** (`84–87 ms` 6-call parallel burst); **compact plain-text `content[0].text`** (`2.3×–99×` smaller than JSON, full JSON in `structuredContent`); **`8,094 B < 8 KB`** across **`15`** descriptor-driven tools (incl. `roslyn_member`, `roslyn_edit_signature`, `roslyn_edit_refactor`, 1-turn `create_file` in `roslyn_edit_transaction`) + inline parameter cheat-sheet in `instructions` | Use `--mode slim` instead of `--mode full` (`63` tools, `90.5 KB`); pass `workspace_path` (worktree root or `.slnx`/`.sln`/`.slnf`) in git worktrees. |
 | **External C# LSP (`csharp-ls`, `Roslyn LSP`)** | Interactive IDE viewports only | `Roslyn LSP`: `~515 ms` refs, `0` interface callers (`854z`); `csharp-ls`: `.NET 11` reference breaks & false diagnostics | Never trust LSP results before `projectInitializationComplete`, and do not treat `csharp-ls` diagnostics/refs as truth on multi-TFM `.slnx` repos. |
 | **`dotnet build` / `dotnet test`** | Final verification gate | `~47–233 s` on large solutions | Run `diag.get_workspace_snapshot --directory-path <dir>` (`~104–240 ms`) first so broken compiles fail fast. |
 
@@ -147,17 +147,17 @@ Mutation command responses include `claim_status` (using shared Git worktree-awa
 ### 7) Workspace-backed directory triage (before `dotnet build`)
 
 ```text
-roscli-fast diag.get_workspace_snapshot --directory-path src/MyProject --brief true --include-diagnostics true --require-workspace true
-roscli-fast diag.get_workspace_snapshot --directory-path src --brief true --require-workspace true --max-files 500
-roscli-fast diag.get_workspace_snapshot --directory-path src --require-workspace true --workspace-path MySolution.slnx
+roscli diag.get_workspace_snapshot --directory-path src/MyProject --brief true --include-diagnostics true --require-workspace true
+roscli diag.get_workspace_snapshot --directory-path src --brief true --require-workspace true --max-files 500
+roscli diag.get_workspace_snapshot --directory-path src --require-workspace true --workspace-path MySolution.slnx
 ```
 
-Note: `diag.get_workspace_snapshot --directory-path` compiles every project rooted under that directory in `~104–240 ms` warm on a bound solution, catching compiler errors across multiple files/projects before a slower `dotnet build`/`test` run.
+Note: `diag.get_workspace_snapshot --directory-path` uses per-tree `SemanticModel.GetDiagnostics` for subfolder/file-set scopes (`< 60%` of a project's trees) and parallelizes multi-project snapshots (`~104–240 ms` warm, `1.17–1.80 s` cold on a bound `.slnf`/`.slnx`), catching compiler errors before a slower `dotnet build`/`test` run.
 
 ## Guardrails (Must Be Explicit)
 
-- **Bind once & fail closed:** In multi-call sessions, bind `roscli workspace.use <MySolution.slnx> --require-solution true` once, set `ROSCLI_DAEMON=required`, and use `roscli-fast` (`%LOCALAPPDATA%\RoslynSkills\bin\roscli-fast.exe`) for hot queries. Stop **only your own** worktree daemon at closeout (`roscli daemon.stop --repo-root <path>`); never run `daemon.prune --all` when sibling agents share the host.
-- **Keep outlines filtered on large files:** `ctx.file_outline` is hot-routed via `roscli-fast.exe` (reading the cached `SyntaxTree` from `WorkspaceHost`), so it stays fast even on huge files; still filter with `--member-name-contains <term> --max-members 20` to keep output tokens bounded.
+- **Bind once & fail closed:** In multi-call sessions, bind `roscli workspace.use <MySolution.slnx|.slnf> --require-solution true` once, set `ROSCLI_DAEMON=required`, and use `roscli` (NativeAOT front door) for hot queries. Stop **only your own** worktree daemon at closeout (`roscli daemon.stop --repo-root <path>`); never run `daemon.prune --all` when sibling agents share the host.
+- **Keep outlines filtered on large files:** `ctx.file_outline` is hot-routed via `roscli` (reading the cached `SyntaxTree` from `WorkspaceHost`), so it stays fast even on huge files; still filter with `--member-name-contains <term> --max-members 20` to keep output tokens bounded.
 
 - `session.open` supports only `.cs` and `.csx`.
 - `session.*` diagnostics are `ad_hoc` (file-only). Missing type/reference errors may be false negatives until verified with workspace-backed diagnostics (`diag.get_file_diagnostics`).
