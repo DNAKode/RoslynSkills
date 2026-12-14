@@ -19,6 +19,12 @@ internal static class Program
         Slim = 1,
     }
 
+    private enum McpTextFormat
+    {
+        Json = 0,
+        Compact = 1,
+    }
+
     private const string JsonRpcVersion = "2.0";
     private const string McpProtocolVersion = "2025-06-18";
     private const string CommandEnvelopeVersion = "1.0";
@@ -37,6 +43,7 @@ internal static class Program
 
     private static HotCommandRouter? Router;
     private static McpToolMode ActiveMode = McpToolMode.Full;
+    private static McpTextFormat ActiveTextFormat = McpTextFormat.Json;
     private static bool ReadOnlyMode;
     private static ReadOnlyMemory<byte> CachedToolListResult;
     private static ReadOnlyMemory<byte> CachedResourceListResult;
@@ -44,7 +51,7 @@ internal static class Program
 
     public static async Task<int> Main(string[] args)
     {
-        if (!TryParseOptions(args, out McpToolMode mode, out bool readOnlyMode, out bool showHelp, out bool showVersion, out string? parseError))
+        if (!TryParseOptions(args, out McpToolMode mode, out McpTextFormat textFormat, out bool readOnlyMode, out bool showHelp, out bool showVersion, out string? parseError))
         {
             await Console.Error.WriteLineAsync(parseError).ConfigureAwait(false);
             return 2;
@@ -52,7 +59,7 @@ internal static class Program
 
         if (showHelp)
         {
-            await Console.Error.WriteLineAsync("Usage: RoslynSkills.McpServer [--mode full|slim] [--read-only] [--version] [--help]").ConfigureAwait(false);
+            await Console.Error.WriteLineAsync("Usage: RoslynSkills.McpServer [--mode full|slim] [--text-format compact|json] [--read-only] [--version] [--help]").ConfigureAwait(false);
             return 0;
         }
 
@@ -64,6 +71,7 @@ internal static class Program
         }
 
         ActiveMode = mode;
+        ActiveTextFormat = textFormat;
         ReadOnlyMode = readOnlyMode;
         ICommandRegistry registry = DefaultRegistryFactory.Create();
         Router = HotCommandRouter.IsEnabled() ? new HotCommandRouter(registry) : null;
@@ -146,8 +154,8 @@ internal static class Program
                             string protocolVersion = ResolveProtocolVersion(@params);
                             string instructions = ActiveMode == McpToolMode.Slim
                                 ? (ReadOnlyMode
-                                    ? "Roslyn-backed C# navigation, mindspace context, method bodies, search, and diagnostics (slim read-only mode: mutating tools disabled). Auto-binds a warm WorkspaceHost daemon; in git worktrees ALWAYS pass workspace_path (worktree root or .slnx/.sln). Call directly without reading schema JSON files unless rejected. Cheat-sheet: roslyn_context({symbol|(file_path,line,column), workspace_path?, max_definition_lines?, brief?}); roslyn_member({symbol|(file_path,(member_name|(line,column))), mode?: member|body, include_line_numbers?, max_chars?, workspace_path?}); roslyn_search({pattern|patterns?, mode?: literal|regex, syntax_filter?: code|declarations|invocations|identifiers|comments|strings, whole_word?, file_path?, roots?, workspace_path?, max_results?, brief?}); roslyn_diag_snapshot({directory_path?, file_paths?, workspace_path?, include_diagnostics?, severity_filter?: [\"Error\"|\"Warning\"], brief?, require_workspace?}); roslyn_nav_symbol; roslyn_nav_references; roslyn_nav_invocations; roslyn_nav_call_hierarchy; roslyn_nav_implementations; roslyn_run({command_id, input}) for read-only commands (ctx.read_window, ctx.file_outline, nav.call_path, analyze.impact_slice, query.batch, workspace.status, daemon.list)."
-                                    : "Roslyn-backed C# navigation, mindspace context, method bodies, search, diagnostics, and edits (slim mode: 15 tools). Auto-binds a warm WorkspaceHost daemon; in git worktrees ALWAYS pass workspace_path (worktree root or .slnx/.sln). Call directly without reading schema JSON files unless rejected. Cheat-sheet: roslyn_context({symbol|(file_path,line,column), workspace_path?, max_definition_lines?, brief?}); roslyn_member({symbol|(file_path,(member_name|(line,column))), mode?: member|body, include_line_numbers?, max_chars?, include_edit_target_text?, workspace_path?}) [prefer over ctx.read_window for full method/member bodies zero-disk]; roslyn_search({pattern|patterns?, mode?: literal|regex, syntax_filter?: code|declarations|invocations|identifiers|comments|strings, whole_word?, file_path?, roots?, workspace_path?, max_results?, brief?}); roslyn_diag_snapshot({directory_path?, file_paths?, workspace_path?, include_diagnostics?, severity_filter?: [\"Error\"|\"Warning\"], brief?, require_workspace?}); roslyn_nav_symbol({symbol|(file_path,line,column)|(file_path,symbol_name), include_body?, max_body_lines?, workspace_path?}); roslyn_nav_references({symbol|symbols|(file_path,line,column), workspace_path?, max_results?}); roslyn_nav_invocations({symbol|symbols|(file_path,line,column), workspace_path?, brief?, max_results?}); roslyn_nav_call_hierarchy({symbol|(file_path,line,column), workspace_path?, direction?: incoming|outgoing|both, max_depth?, brief?}); roslyn_nav_implementations({symbol|(file_path,line,column), workspace_path?, max_results?}); roslyn_edit_rename({symbol|(file_path,line,column), new_name, apply?, workspace_path?}); roslyn_edit_signature({symbol|(file_path,line,column), parameters?, return_type?, new_name?, apply?, workspace_path?}); roslyn_edit_refactor({symbol|(file_path,(selection_text|(line,column))), member_name?, end_line?, end_column?, refactoring_title?, provider?, apply?, format?, abort_on_new_errors?, workspace_path?}) [apply:false discovers refactorings]; roslyn_edit_code_fix({file_path, diagnostic_id?, line?, column?, fix_title?, apply?, workspace_path?}); roslyn_edit_transaction({operations:[{kind: add_using|remove_using|add_member|replace_member|remove_member|replace_in_member|replace_text|insert_text|replace_span|set_content, ...}], file_path?, expected_sha256?, expected_file_hashes?, apply?, atomic?, format?, abort_on_new_errors?, include_diagnostics?, workspace_path?}); roslyn_run({command_id, input}) for ctx.read_window, ctx.file_outline, edit.format_document, edit.update_usings, repair.propose_from_diagnostics, repair.apply_plan, nav.call_path, analyze.impact_slice, query.batch, workspace.*, daemon.list, daemon.stop.")
+                                    ? "Roslyn-backed C# navigation, context, method bodies, overlay-indexed search, and diagnostics (slim read-only mode, compact text output). Auto-binds a warm WorkspaceHost daemon; in git worktrees ALWAYS pass workspace_path (worktree root or .slnx/.sln/.slnf). Call directly without reading schema JSON files unless rejected. Cheat-sheet: roslyn_search({pattern|patterns|queries?, mode?: literal|regex, syntax_filter?: code|declarations|invocations|identifiers|comments|strings, whole_word?, file_path?, roots?, workspace_path?, max_results?, brief?}) [2ms in-memory trigram+token index over all .cs text+comments+strings]; roslyn_context({symbol|(file_path,line,column), workspace_path?, max_definition_lines?, brief?}); roslyn_member({symbol|(file_path,(member_name|(line,column))), mode?: member|body, include_line_numbers?, max_chars?, workspace_path?}); roslyn_diag_snapshot({directory_path?, file_paths?, workspace_path?, include_diagnostics?, severity_filter?: [\"Error\"|\"Warning\"], brief?, require_workspace?}); roslyn_nav_symbol; roslyn_nav_references; roslyn_nav_invocations; roslyn_nav_call_hierarchy; roslyn_nav_implementations; roslyn_run({command_id, input}) for read-only commands (ctx.read_window, ctx.file_outline, nav.call_path, analyze.impact_slice, query.batch, workspace.status, daemon.list)."
+                                    : "Roslyn-backed C# navigation, context, method bodies, overlay-indexed search, diagnostics, and single-turn verified edits (slim mode: 15 tools, compact text output). Auto-binds a warm WorkspaceHost daemon; in git worktrees ALWAYS pass workspace_path (worktree root or .slnx/.sln/.slnf). Call directly without reading schema JSON files unless rejected. Cheat-sheet: roslyn_search({pattern|patterns|queries?, mode?: literal|regex, syntax_filter?: code|declarations|invocations|identifiers|comments|strings, whole_word?, file_path?, roots?, workspace_path?, max_results?, brief?}) [2ms in-memory trigram+token index over all .cs text+comments+strings]; roslyn_context({symbol|(file_path,line,column), workspace_path?, max_definition_lines?, brief?}); roslyn_member({symbol|(file_path,(member_name|(line,column))), mode?: member|body, include_line_numbers?, max_chars?, include_edit_target_text?, workspace_path?}); roslyn_diag_snapshot({directory_path?, file_paths?, workspace_path?, include_diagnostics?, severity_filter?: [\"Error\"|\"Warning\"], brief?, require_workspace?}); roslyn_nav_symbol({symbol|(file_path,line,column)|(file_path,symbol_name), include_body?, max_body_lines?, workspace_path?}); roslyn_nav_references({symbol|symbols|(file_path,line,column), workspace_path?, max_results?}); roslyn_nav_invocations({symbol|symbols|(file_path,line,column), workspace_path?, brief?, max_results?}); roslyn_nav_call_hierarchy({symbol|(file_path,line,column), workspace_path?, direction?: incoming|outgoing|both, max_depth?, brief?}); roslyn_nav_implementations({symbol|(file_path,line,column), workspace_path?, max_results?}); roslyn_edit_transaction({file_path?, operations:[{kind: add_using|remove_using|add_member|replace_member|remove_member|replace_in_member|replace_text|insert_text|replace_span|set_content, member?, old?, new?, code?, using?, ...}], expected_sha256?, apply?, atomic?, format?, abort_on_new_errors?, include_diagnostics?: true, workspace_path?}) [1-turn edit + span-format + live compile diagnostics]; roslyn_edit_rename; roslyn_edit_signature; roslyn_edit_refactor [apply:false discovers]; roslyn_edit_code_fix; roslyn_run({command_id, input}) for ctx.read_window, ctx.file_outline, edit.format_document, edit.update_usings, repair.*, nav.call_path, analyze.impact_slice, query.batch, workspace.*, daemon.list, daemon.stop.")
                                 : (ReadOnlyMode
                                     ? "Roslyn-backed C# navigation and diagnostics (read-only mode: mutating tools disabled). Tool names map from command ids via roslyn_<command_id_with_underscores>."
                                     : "Roslyn-backed C# navigation, diagnostics, and edits. Tool names map from command ids via roslyn_<command_id_with_underscores>. Resource template invocation is available via roslyn://command/{commandId}.");
@@ -417,9 +425,17 @@ internal static class Program
         return CachedResourceTemplateListResult;
     }
 
-    private static bool TryParseOptions(string[] args, out McpToolMode mode, out bool readOnlyMode, out bool showHelp, out bool showVersion, out string? error)
+    private static bool TryParseOptions(
+        string[] args,
+        out McpToolMode mode,
+        out McpTextFormat textFormat,
+        out bool readOnlyMode,
+        out bool showHelp,
+        out bool showVersion,
+        out string? error)
     {
         mode = ParseModeFromEnvironment();
+        McpTextFormat? explicitTextFormat = ParseTextFormatFromEnvironment();
         readOnlyMode = ParseReadOnlyFromEnvironment();
         showHelp = false;
         showVersion = false;
@@ -431,12 +447,14 @@ internal static class Program
             if (arg is "--help" or "-h")
             {
                 showHelp = true;
+                textFormat = explicitTextFormat ?? (mode == McpToolMode.Slim ? McpTextFormat.Compact : McpTextFormat.Json);
                 return true;
             }
 
             if (arg is "--version" or "-v")
             {
                 showVersion = true;
+                textFormat = explicitTextFormat ?? (mode == McpToolMode.Slim ? McpTextFormat.Compact : McpTextFormat.Json);
                 return true;
             }
 
@@ -465,6 +483,7 @@ internal static class Program
                 }
 
                 error = $"Unsupported --read-only value '{value}'. Supported values: true, false.";
+                textFormat = McpTextFormat.Json;
                 return false;
             }
 
@@ -475,6 +494,7 @@ internal static class Program
                     if (i + 1 >= args.Length)
                     {
                         error = "Option '--mode' requires a value ('full' or 'slim').";
+                        textFormat = McpTextFormat.Json;
                         return false;
                     }
 
@@ -484,17 +504,73 @@ internal static class Program
                 if (!TryParseModeValue(value, out mode))
                 {
                     error = $"Unsupported --mode value '{value}'. Supported values: full, slim.";
+                    textFormat = McpTextFormat.Json;
                     return false;
                 }
 
                 continue;
             }
 
-            error = $"Unknown option '{args[i]}'. Usage: RoslynSkills.McpServer [--mode full|slim] [--read-only] [--version] [--help]";
+            if (string.Equals(arg, "--text-format", StringComparison.OrdinalIgnoreCase))
+            {
+                if (value is null)
+                {
+                    if (i + 1 >= args.Length)
+                    {
+                        error = "Option '--text-format' requires a value ('compact' or 'json').";
+                        textFormat = McpTextFormat.Json;
+                        return false;
+                    }
+
+                    value = args[++i];
+                }
+
+                if (!TryParseTextFormatValue(value, out McpTextFormat parsedFormat))
+                {
+                    error = $"Unsupported --text-format value '{value}'. Supported values: compact, json.";
+                    textFormat = McpTextFormat.Json;
+                    return false;
+                }
+
+                explicitTextFormat = parsedFormat;
+                continue;
+            }
+
+            error = $"Unknown option '{args[i]}'. Usage: RoslynSkills.McpServer [--mode full|slim] [--text-format compact|json] [--read-only] [--version] [--help]";
+            textFormat = McpTextFormat.Json;
             return false;
         }
 
+        textFormat = explicitTextFormat ?? (mode == McpToolMode.Slim ? McpTextFormat.Compact : McpTextFormat.Json);
         return true;
+    }
+
+    private static McpTextFormat? ParseTextFormatFromEnvironment()
+    {
+        string? raw = Environment.GetEnvironmentVariable("ROSLYNSKILLS_MCP_TEXT_FORMAT");
+        return !string.IsNullOrWhiteSpace(raw) && TryParseTextFormatValue(raw, out McpTextFormat parsed)
+            ? parsed
+            : null;
+    }
+
+    private static bool TryParseTextFormatValue(string raw, out McpTextFormat format)
+    {
+        string trimmed = raw.Trim();
+        if (string.Equals(trimmed, "compact", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "text", StringComparison.OrdinalIgnoreCase))
+        {
+            format = McpTextFormat.Compact;
+            return true;
+        }
+
+        if (string.Equals(trimmed, "json", StringComparison.OrdinalIgnoreCase))
+        {
+            format = McpTextFormat.Json;
+            return true;
+        }
+
+        format = McpTextFormat.Json;
+        return false;
     }
 
     private static bool ParseReadOnlyFromEnvironment()
@@ -661,7 +737,7 @@ internal static class Program
             CommandEnvelope daemonEnvelope = Router is not null
                 ? await Router.RunDaemonManagementCommandAsync(resolvedCommandId, commandInput, CancellationToken.None).ConfigureAwait(false)
                 : await HotCommandRouter.RunDaemonManagementStandaloneAsync(resolvedCommandId, commandInput, CancellationToken.None).ConfigureAwait(false);
-            await WriteToolEnvelopeResultAsync(output, idElement, daemonEnvelope).ConfigureAwait(false);
+            await WriteToolEnvelopeResultAsync(output, idElement, daemonEnvelope, commandInput).ConfigureAwait(false);
             return;
         }
 
@@ -691,18 +767,28 @@ internal static class Program
                 Preview: $"{resolvedCommandId} failed",
                 Summary: $"Command '{resolvedCommandId}' was not found.",
                 Transport: new CommandTransportMetadata(Mode: "mcp"));
-            await WriteToolEnvelopeResultAsync(output, idElement, notFoundEnvelope).ConfigureAwait(false);
+            await WriteToolEnvelopeResultAsync(output, idElement, notFoundEnvelope, commandInput).ConfigureAwait(false);
             return;
         }
 
         CommandEnvelope envelope = await ExecuteCommandAsync(command, resolvedCommandId, commandInput).ConfigureAwait(false);
-        await WriteToolEnvelopeResultAsync(output, idElement, envelope).ConfigureAwait(false);
+        await WriteToolEnvelopeResultAsync(output, idElement, envelope, commandInput).ConfigureAwait(false);
     }
 
-    private static async Task WriteToolEnvelopeResultAsync(Stream output, JsonElement idElement, CommandEnvelope envelope)
+    private static async Task WriteToolEnvelopeResultAsync(Stream output, JsonElement idElement, CommandEnvelope envelope, JsonElement requestInput)
     {
-        // Emit the full JSON envelope in content[0].text for MCP clients that ignore structuredContent.
-        string resultText = JsonSerializer.Serialize(envelope, JsonOptions);
+        McpTextFormat effectiveFormat = ActiveTextFormat;
+        if (requestInput.ValueKind == JsonValueKind.Object &&
+            TryGetStringProperty(requestInput, "text_format", out string? perCallFormat) &&
+            !string.IsNullOrWhiteSpace(perCallFormat) &&
+            TryParseTextFormatValue(perCallFormat, out McpTextFormat parsedPerCall))
+        {
+            effectiveFormat = parsedPerCall;
+        }
+
+        string resultText = effectiveFormat == McpTextFormat.Compact
+            ? McpCompactTextFormatter.Format(envelope, requestInput, JsonOptions)
+            : JsonSerializer.Serialize(envelope, JsonOptions);
         await WriteUtf8MessageAsync(output, writer =>
         {
             writer.WriteStartObject();

@@ -235,11 +235,10 @@ public sealed class Pass6McpMultiWorktreeTests
                     Assert.Equal(1, structured.GetProperty("data").GetProperty("files_scanned").GetInt32());
                     Assert.Equal(1, structured.GetProperty("data").GetProperty("analysis_scope").GetProperty("resolved_scope_count").GetInt32());
 
-                    string textJson = searchScopedB.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
-                    using JsonDocument textDoc = JsonDocument.Parse(textJson);
-                    Assert.True(textDoc.RootElement.GetProperty("ok").GetBoolean(), textJson);
-                    Assert.Equal(endpointB, textDoc.RootElement.GetProperty("transport").GetProperty("daemon_endpoint").GetString());
-                    Assert.Equal(1, textDoc.RootElement.GetProperty("data").GetProperty("files_scanned").GetInt32());
+                    string compactText = searchScopedB.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+                    Assert.StartsWith("search ", compactText, StringComparison.Ordinal);
+                    Assert.Contains("Lib/Service.cs:", compactText, StringComparison.Ordinal);
+                    Assert.True(compactText.Length < structured.GetRawText().Length);
                 }
 
                 // 5. roslyn_edit_transaction routed solely via operations[0].file_path -> repoA vs wtB.
@@ -473,17 +472,62 @@ public sealed class Pass6McpMultiWorktreeTests
                     Assert.Equal("workspace_overlay_index", structured.GetProperty("data").GetProperty("analysis_scope").GetProperty("text_source").GetString());
                     Assert.True(structured.GetProperty("data").GetProperty("total_matches").GetInt32() >= 1);
 
+                    string compactText = result.GetProperty("content")[0].GetProperty("text").GetString()!;
+                    Assert.StartsWith("search ", compactText, StringComparison.Ordinal);
+                    Assert.Contains("SearchAutoBindMarker", compactText, StringComparison.Ordinal);
+                    Assert.Contains("overlay", compactText, StringComparison.Ordinal);
+                    Assert.True(compactText.Length < structured.GetRawText().Length, $"Expected compact text ({compactText.Length}B) < JSON ({structured.GetRawText().Length}B)");
+                }
+
+                // Verify per-call text_format="json" override emits full JSON in content[0].text.
+                using (JsonDocument jsonOverrideResp = await SendMcpAsync(slimMcp, 21, "tools/call", new
+                {
+                    name = "roslyn_search",
+                    arguments = new
+                    {
+                        pattern = "SearchAutoBindMarker",
+                        workspace_path = repoRoot,
+                        syntax_filter = "strings",
+                        text_format = "json",
+                    },
+                }))
+                {
+                    JsonElement result = jsonOverrideResp.RootElement.GetProperty("result");
+                    JsonElement structured = result.GetProperty("structuredContent");
                     string textJson = result.GetProperty("content")[0].GetProperty("text").GetString()!;
                     using JsonDocument textDoc = JsonDocument.Parse(textJson);
-                    JsonElement textRoot = textDoc.RootElement;
-                    Assert.True(textRoot.GetProperty("ok").GetBoolean(), textJson);
-                    Assert.Equal("ctx.search_text", textRoot.GetProperty("commandId").GetString());
-                    Assert.Equal(
-                        structured.GetProperty("transport").GetProperty("daemon_endpoint").GetString(),
-                        textRoot.GetProperty("transport").GetProperty("daemon_endpoint").GetString());
+                    Assert.True(textDoc.RootElement.GetProperty("ok").GetBoolean(), textJson);
+                    Assert.Equal("ctx.search_text", textDoc.RootElement.GetProperty("commandId").GetString());
                     Assert.Equal(
                         structured.GetProperty("data").GetProperty("total_matches").GetInt32(),
-                        textRoot.GetProperty("data").GetProperty("total_matches").GetInt32());
+                        textDoc.RootElement.GetProperty("data").GetProperty("total_matches").GetInt32());
+                }
+
+                // Verify edit.transaction ergonomic aliases (old/new) + compact post-edit diagnostics.
+                using (JsonDocument txAliasResp = await SendMcpAsync(slimMcp, 22, "tools/call", new
+                {
+                    name = "roslyn_edit_transaction",
+                    arguments = new
+                    {
+                        workspace_path = repoRoot,
+                        file_path = Path.Combine(repoRoot, "Lib", "Service.cs"),
+                        apply = true,
+                        format = true,
+                        abort_on_new_errors = true,
+                        operations = new object[]
+                        {
+                            new Dictionary<string, object?> { ["kind"] = "replace_in_member", ["member"] = "Service.Leaf", ["old"] = "return 303;", ["new"] = "return 77;" },
+                        },
+                    },
+                }))
+                {
+                    JsonElement result = txAliasResp.RootElement.GetProperty("result");
+                    JsonElement structured = result.GetProperty("structuredContent");
+                    Assert.True(structured.GetProperty("ok").GetBoolean(), txAliasResp.RootElement.GetRawText());
+                    Assert.Equal(1, structured.GetProperty("data").GetProperty("wrote_file_count").GetInt32());
+                    string compactText = result.GetProperty("content")[0].GetProperty("text").GetString()!;
+                    Assert.StartsWith("edit.transaction ok", compactText, StringComparison.Ordinal);
+                    Assert.Contains("diag: clean", compactText, StringComparison.Ordinal);
                 }
 
                 using (JsonDocument stopResp = await SendMcpAsync(slimMcp, 3, "tools/call", new

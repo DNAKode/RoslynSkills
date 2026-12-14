@@ -24,7 +24,7 @@ namespace RoslynSkills.McpServer;
 internal sealed class HotCommandRouter : IAsyncDisposable
 {
     private const string EnvelopeVersion = "1.0";
-    private const int MaxPooledConnectionsPerRepo = 4;
+    private const int MaxPooledConnectionsPerRepo = 8;
     private const long StatCacheTtlMs = 1000;
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan ToolCallTimeout = TimeSpan.FromMinutes(5);
@@ -745,7 +745,8 @@ internal sealed class HotCommandRouter : IAsyncDisposable
 
         string ext = Path.GetExtension(workspacePath);
         bool isSolution = string.Equals(ext, ".slnx", StringComparison.OrdinalIgnoreCase) ||
-                          string.Equals(ext, ".sln", StringComparison.OrdinalIgnoreCase);
+                          string.Equals(ext, ".sln", StringComparison.OrdinalIgnoreCase) ||
+                          string.Equals(ext, ".slnf", StringComparison.OrdinalIgnoreCase);
         JsonElement preloadInput = JsonSerializer.SerializeToElement(new
         {
             workspace_path = Path.GetFullPath(workspacePath),
@@ -1040,6 +1041,7 @@ internal sealed class HotCommandRouter : IAsyncDisposable
         string ext = Path.GetExtension(path);
         return string.Equals(ext, ".slnx", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(ext, ".sln", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(ext, ".slnf", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(ext, ".csproj", StringComparison.OrdinalIgnoreCase) ||
                string.Equals(ext, ".vbproj", StringComparison.OrdinalIgnoreCase);
     }

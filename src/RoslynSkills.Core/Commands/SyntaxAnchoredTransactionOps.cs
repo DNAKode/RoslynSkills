@@ -133,18 +133,18 @@ internal static class SyntaxAnchoredTransactionOps
                         $"Operation at index {index} (replace_in_member) requires non-empty string property 'member_name' (or alias 'symbol'/'member')."));
                 }
 
-                if (!TryGetRawString(op, "old_text", out string oldText) || oldText.Length == 0)
+                if (!(TryGetRawString(op, "old_text", out string oldText) || TryGetRawString(op, "old", out oldText)) || oldText.Length == 0)
                 {
                     errors.Add(new CommandError(
                         "invalid_input",
-                        $"Operation at index {index} (replace_in_member) requires non-empty string property 'old_text'."));
+                        $"Operation at index {index} (replace_in_member) requires non-empty string property 'old_text' (or alias 'old')."));
                 }
 
-                if (!TryGetRawString(op, "new_text", out _))
+                if (!(TryGetRawString(op, "new_text", out _) || TryGetRawString(op, "new", out _)))
                 {
                     errors.Add(new CommandError(
                         "invalid_input",
-                        $"Operation at index {index} (replace_in_member) requires string property 'new_text'."));
+                        $"Operation at index {index} (replace_in_member) requires string property 'new_text' (or alias 'new')."));
                 }
 
                 ValidateOptionalStringProp(op, "type_name", index, errors);
@@ -803,8 +803,16 @@ internal static class SyntaxAnchoredTransactionOps
         string[]? parameterTypes = GetOptionalStringArray(op, "parameter_types");
         int? overloadIndex = GetOptionalInt(op, "overload_index");
         string mode = (GetOptionalString(op, "mode") ?? "member").Trim().ToLowerInvariant();
-        string oldText = op.GetProperty("old_text").GetString()!;
-        string rawNewText = op.GetProperty("new_text").GetString() ?? string.Empty;
+        TryGetRawString(op, "old_text", out string oldText);
+        if (string.IsNullOrEmpty(oldText))
+        {
+            TryGetRawString(op, "old", out oldText);
+        }
+
+        if (!TryGetRawString(op, "new_text", out string rawNewText))
+        {
+            TryGetRawString(op, "new", out rawNewText);
+        }
         string newText = NormalizeTextForFile(snapshot, rawNewText);
         bool replaceAll = InputParsing.GetOptionalBool(op, "replace_all", defaultValue: false);
 

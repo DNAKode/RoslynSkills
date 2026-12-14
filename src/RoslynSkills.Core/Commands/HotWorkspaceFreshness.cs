@@ -20,7 +20,7 @@ internal static class HotWorkspaceFreshnessSettings
     public const string WatcherFastPathMode = "watcher_fast_path";
     public const string FullScanMode = "full_scan";
 
-    private const int DefaultSafetySweepSeconds = 15;
+    private const int DefaultSafetySweepSeconds = 180;
 
     /// <summary>How long a call waits for the watcher to prove it is caught up before it falls back to a full scan.</summary>
     public static TimeSpan BarrierTimeout { get; } = TimeSpan.FromMilliseconds(250);

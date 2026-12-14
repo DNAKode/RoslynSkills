@@ -255,7 +255,7 @@ public sealed class HotWorkspaceFastFreshnessTests
         Assert.False(HotWorkspaceFreshnessSettings.IsSweepRequested(null));
         Assert.False(HotWorkspaceFreshnessSettings.IsSweepRequested("fast"));
         Assert.Equal(TimeSpan.FromSeconds(7), HotWorkspaceFreshnessSettings.ResolveSafetyInterval("7"));
-        Assert.Equal(TimeSpan.FromSeconds(15), HotWorkspaceFreshnessSettings.ResolveSafetyInterval("nonsense"));
+        Assert.Equal(TimeSpan.FromSeconds(180), HotWorkspaceFreshnessSettings.ResolveSafetyInterval("nonsense"));
         Assert.Equal(TimeSpan.Zero, HotWorkspaceFreshnessSettings.ResolveSafetyInterval("0"));
     }
 

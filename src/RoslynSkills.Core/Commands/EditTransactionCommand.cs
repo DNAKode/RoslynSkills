@@ -495,18 +495,18 @@ public sealed class EditTransactionCommand : IAgentCommand
         switch (operationKind)
         {
             case "set_content":
-                TryGetRequiredOperationString(operationElement, "new_content", index, errors, allowEmpty: true, out _);
+                TryGetRequiredOperationStringAlias(operationElement, ["new_content", "content", "code"], index, errors, allowEmpty: true, out _);
                 break;
 
             case "replace_text":
-                TryGetRequiredOperationString(operationElement, "old_text", index, errors, allowEmpty: false, out _);
-                TryGetRequiredOperationString(operationElement, "new_text", index, errors, allowEmpty: true, out _);
+                TryGetRequiredOperationStringAlias(operationElement, ["old_text", "old"], index, errors, allowEmpty: false, out _);
+                TryGetRequiredOperationStringAlias(operationElement, ["new_text", "new"], index, errors, allowEmpty: true, out _);
                 InputParsing.ValidateOptionalBool(operationElement, "replace_all", errors);
                 break;
 
             case "insert_text":
-                TryGetRequiredOperationString(operationElement, "anchor_text", index, errors, allowEmpty: false, out _);
-                TryGetRequiredOperationString(operationElement, "insert_text", index, errors, allowEmpty: true, out _);
+                TryGetRequiredOperationStringAlias(operationElement, ["anchor_text", "anchor"], index, errors, allowEmpty: false, out _);
+                TryGetRequiredOperationStringAlias(operationElement, ["insert_text", "text", "new_text", "new"], index, errors, allowEmpty: true, out _);
                 string position = GetPosition(operationElement);
                 if (!position.Equals("before", StringComparison.OrdinalIgnoreCase) &&
                     !position.Equals("after", StringComparison.OrdinalIgnoreCase))
@@ -695,7 +695,7 @@ public sealed class EditTransactionCommand : IAgentCommand
         int index,
         TransactionFileState state)
     {
-        string rawNewContent = operationElement.GetProperty("new_content").GetString() ?? string.Empty;
+        string rawNewContent = GetOperationStringAlias(operationElement, "new_content", "content", "code");
         string normalizedContent = NormalizeTextForFile(state.Snapshot, rawNewContent);
         SourceText before = state.Current;
         SourceText after = SourceText.From(normalizedContent, state.Snapshot.Encoding);
@@ -717,8 +717,8 @@ public sealed class EditTransactionCommand : IAgentCommand
         int index,
         TransactionFileState state)
     {
-        string oldText = operationElement.GetProperty("old_text").GetString()!;
-        string rawNewText = operationElement.GetProperty("new_text").GetString() ?? string.Empty;
+        string oldText = GetOperationStringAlias(operationElement, "old_text", "old");
+        string rawNewText = GetOperationStringAlias(operationElement, "new_text", "new");
         string newText = NormalizeTextForFile(state.Snapshot, rawNewText);
         bool replaceAll = InputParsing.GetOptionalBool(operationElement, "replace_all", defaultValue: false);
 
@@ -779,8 +779,8 @@ public sealed class EditTransactionCommand : IAgentCommand
         int index,
         TransactionFileState state)
     {
-        string anchorText = operationElement.GetProperty("anchor_text").GetString()!;
-        string rawInsertText = operationElement.GetProperty("insert_text").GetString() ?? string.Empty;
+        string anchorText = GetOperationStringAlias(operationElement, "anchor_text", "anchor");
+        string rawInsertText = GetOperationStringAlias(operationElement, "insert_text", "text", "new_text", "new");
         string insertText = NormalizeTextForFile(state.Snapshot, rawInsertText);
         string position = GetPosition(operationElement);
 
@@ -1254,7 +1254,7 @@ public sealed class EditTransactionCommand : IAgentCommand
             }
         }
 
-        if (operationElement.TryGetProperty("old_text", out _))
+        if (operationElement.TryGetProperty("old_text", out _) || operationElement.TryGetProperty("old", out _))
         {
             operationKind = "replace_text";
             return true;
@@ -1263,6 +1263,60 @@ public sealed class EditTransactionCommand : IAgentCommand
         errors?.Add(new CommandError(
             "invalid_input",
             $"Operation at index {index} requires string property 'operation' (or alias 'kind'/'type')."));
+        return false;
+    }
+
+    private static string GetOperationStringAlias(JsonElement operationElement, params string[] propertyNames)
+    {
+        foreach (string propertyName in propertyNames)
+        {
+            if (operationElement.TryGetProperty(propertyName, out JsonElement property) &&
+                property.ValueKind == JsonValueKind.String)
+            {
+                return property.GetString() ?? string.Empty;
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private static bool TryGetRequiredOperationStringAlias(
+        JsonElement operationElement,
+        string[] propertyNames,
+        int index,
+        List<CommandError>? errors,
+        bool allowEmpty,
+        out string value)
+    {
+        value = string.Empty;
+        foreach (string propertyName in propertyNames)
+        {
+            if (operationElement.TryGetProperty(propertyName, out JsonElement property))
+            {
+                if (property.ValueKind != JsonValueKind.String)
+                {
+                    errors?.Add(new CommandError(
+                        "invalid_input",
+                        $"Operation at index {index} property '{propertyName}' must be a string."));
+                    return false;
+                }
+
+                value = property.GetString() ?? string.Empty;
+                if (!allowEmpty && value.Length == 0)
+                {
+                    errors?.Add(new CommandError(
+                        "invalid_input",
+                        $"Operation at index {index} property '{propertyName}' must not be empty."));
+                    return false;
+                }
+
+                return true;
+            }
+        }
+
+        errors?.Add(new CommandError(
+            "invalid_input",
+            $"Operation at index {index} requires string property '{propertyNames[0]}'."));
         return false;
     }
 

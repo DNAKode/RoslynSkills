@@ -262,11 +262,11 @@ public sealed class Pass5CliAndMcpTests
                     Assert.Equal(64, serviceSha.Length);
                     Assert.Contains("Middle", data.GetProperty("callers").GetRawText(), StringComparison.Ordinal);
 
-                    string textJson = ctxResp.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
-                    using JsonDocument textDoc = JsonDocument.Parse(textJson);
-                    Assert.True(textDoc.RootElement.GetProperty("ok").GetBoolean(), textJson);
-                    Assert.Equal("ctx.symbol_context", textDoc.RootElement.GetProperty("commandId").GetString());
-                    Assert.Equal(serviceSha, textDoc.RootElement.GetProperty("data").GetProperty("symbol").GetProperty("file_sha256").GetString());
+                    string compactText = ctxResp.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+                    Assert.StartsWith("context ", compactText, StringComparison.Ordinal);
+                    Assert.Contains(serviceSha, compactText, StringComparison.Ordinal);
+                    Assert.Contains("Middle", compactText, StringComparison.Ordinal);
+                    Assert.True(compactText.Length < structured.GetRawText().Length, $"Expected compact text ({compactText.Length}B) < JSON ({structured.GetRawText().Length}B)");
                 }
 
                 // Second call: roslyn_search uses warm overlay index with syntax_filter=declarations.
@@ -282,13 +282,10 @@ public sealed class Pass5CliAndMcpTests
                     Assert.Equal("workspace_overlay_index", data.GetProperty("analysis_scope").GetProperty("text_source").GetString());
                     Assert.True(data.GetProperty("total_matches").GetInt32() >= 1);
 
-                    string textJson = searchResp.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
-                    using JsonDocument textDoc = JsonDocument.Parse(textJson);
-                    Assert.True(textDoc.RootElement.GetProperty("ok").GetBoolean(), textJson);
-                    Assert.Equal("ctx.search_text", textDoc.RootElement.GetProperty("commandId").GetString());
-                    Assert.Equal(
-                        data.GetProperty("total_matches").GetInt32(),
-                        textDoc.RootElement.GetProperty("data").GetProperty("total_matches").GetInt32());
+                    string compactText = searchResp.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+                    Assert.StartsWith("search ", compactText, StringComparison.Ordinal);
+                    Assert.Contains("Leaf", compactText, StringComparison.Ordinal);
+                    Assert.True(compactText.Length < structured.GetRawText().Length, $"Expected compact text ({compactText.Length}B) < JSON ({structured.GetRawText().Length}B)");
                 }
 
                 // Third call: roslyn_edit_rename by --symbol (dry-run).
@@ -385,11 +382,9 @@ public sealed class Pass5CliAndMcpTests
                     Assert.Equal("workspace_overlay_index", data.GetProperty("text_source").GetString());
                     Assert.Contains("return 42;", data.GetProperty("content").GetString());
 
-                    string textJson = readResp.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
-                    using JsonDocument textDoc = JsonDocument.Parse(textJson);
-                    Assert.True(textDoc.RootElement.GetProperty("ok").GetBoolean(), textJson);
-                    Assert.Equal("ctx.read_window", textDoc.RootElement.GetProperty("commandId").GetString());
-                    Assert.Contains("return 42;", textDoc.RootElement.GetProperty("data").GetProperty("content").GetString());
+                    string compactText = readResp.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+                    Assert.StartsWith("window ", compactText, StringComparison.Ordinal);
+                    Assert.Contains("return 42;", compactText, StringComparison.Ordinal);
                 }
 
                 // Seventh call: roslyn_member returns full method body zero-disk from warm overlay index!
@@ -399,13 +394,16 @@ public sealed class Pass5CliAndMcpTests
                     arguments = new { symbol = "Lib.Service.Leaf", mode = "body" },
                 }))
                 {
-                    string textJson = memberResp.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
-                    using JsonDocument textDoc = JsonDocument.Parse(textJson);
-                    Assert.True(textDoc.RootElement.GetProperty("ok").GetBoolean(), textJson);
-                    Assert.Equal("ctx.member_source", textDoc.RootElement.GetProperty("commandId").GetString());
-                    JsonElement data = textDoc.RootElement.GetProperty("data");
+                    JsonElement structured = memberResp.RootElement.GetProperty("result").GetProperty("structuredContent");
+                    Assert.True(structured.GetProperty("ok").GetBoolean(), memberResp.RootElement.GetRawText());
+                    Assert.Equal("ctx.member_source", structured.GetProperty("commandId").GetString());
+                    JsonElement data = structured.GetProperty("data");
                     Assert.Equal("workspace_overlay_index", data.GetProperty("text_source").GetString());
                     Assert.Contains("return 42;", data.GetProperty("source").GetProperty("text").GetString());
+
+                    string compactText = memberResp.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+                    Assert.StartsWith("member ", compactText, StringComparison.Ordinal);
+                    Assert.Contains("return 42;", compactText, StringComparison.Ordinal);
                 }
 
                 // Eighth call: roslyn_nav_symbol with include_body returns full declaration body zero-disk.
@@ -415,13 +413,16 @@ public sealed class Pass5CliAndMcpTests
                     arguments = new { symbol = "Lib.Service.Leaf", include_body = true },
                 }))
                 {
-                    string textJson = navSymResp.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
-                    using JsonDocument textDoc = JsonDocument.Parse(textJson);
-                    Assert.True(textDoc.RootElement.GetProperty("ok").GetBoolean(), textJson);
-                    Assert.Equal("nav.go_to_definition", textDoc.RootElement.GetProperty("commandId").GetString());
-                    JsonElement data = textDoc.RootElement.GetProperty("data");
+                    JsonElement structured = navSymResp.RootElement.GetProperty("result").GetProperty("structuredContent");
+                    Assert.True(structured.GetProperty("ok").GetBoolean(), navSymResp.RootElement.GetRawText());
+                    Assert.Equal("nav.go_to_definition", structured.GetProperty("commandId").GetString());
+                    JsonElement data = structured.GetProperty("data");
                     Assert.Equal("workspace_overlay_index", data.GetProperty("text_source").GetString());
                     Assert.Contains("return 42;", data.GetProperty("definitions")[0].GetProperty("body").GetString());
+
+                    string compactText = navSymResp.RootElement.GetProperty("result").GetProperty("content")[0].GetProperty("text").GetString()!;
+                    Assert.StartsWith("symbol ", compactText, StringComparison.Ordinal);
+                    Assert.Contains("return 42;", compactText, StringComparison.Ordinal);
                 }
             }
             finally

@@ -245,6 +245,12 @@ internal sealed class StaticAnalysisWorkspace
                         .ConfigureAwait(false);
                 }
 
+                if (string.Equals(extension, ".slnf", StringComparison.OrdinalIgnoreCase))
+                {
+                    return await OpenSlnfAsSolutionAsync(workspace, workspaceFilePath, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
                 return await workspace.OpenSolutionAsync(workspaceFilePath, cancellationToken: cancellationToken)
                     .ConfigureAwait(false);
             }
@@ -843,7 +849,8 @@ internal sealed class StaticAnalysisWorkspace
         return string.Equals(extension, ".csproj", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(extension, ".vbproj", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(extension, ".sln", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(extension, ".slnx", StringComparison.OrdinalIgnoreCase);
+            string.Equals(extension, ".slnx", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(extension, ".slnf", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string ResolveWorkspaceKind(string path)
@@ -853,6 +860,11 @@ internal sealed class StaticAnalysisWorkspace
             string.Equals(extension, ".vbproj", StringComparison.OrdinalIgnoreCase))
         {
             return "project";
+        }
+
+        if (string.Equals(extension, ".slnf", StringComparison.OrdinalIgnoreCase))
+        {
+            return "slnf";
         }
 
         return string.Equals(extension, ".slnx", StringComparison.OrdinalIgnoreCase)
@@ -928,6 +940,91 @@ internal sealed class StaticAnalysisWorkspace
             catch (Exception ex) when (ex.Message.Contains("already part of the workspace", StringComparison.OrdinalIgnoreCase))
             {
                 // Referenced projects can be loaded transitively before their explicit .slnx entry is processed.
+                loaded.Add(projectPath);
+            }
+        }
+
+        return last ?? workspace.CurrentSolution;
+    }
+
+    private static async Task<Solution> OpenSlnfAsSolutionAsync(
+        MSBuildWorkspace workspace,
+        string slnfPath,
+        CancellationToken cancellationToken)
+    {
+        string fullPath = Path.GetFullPath(slnfPath);
+        string slnfDirectory = Path.GetDirectoryName(fullPath) ?? Environment.CurrentDirectory;
+
+        using System.Text.Json.JsonDocument doc = System.Text.Json.JsonDocument.Parse(
+            await File.ReadAllTextAsync(fullPath, cancellationToken).ConfigureAwait(false));
+        if (!doc.RootElement.TryGetProperty("solution", out System.Text.Json.JsonElement solutionObj) ||
+            solutionObj.ValueKind != System.Text.Json.JsonValueKind.Object)
+        {
+            throw new InvalidOperationException($".slnf file '{fullPath}' does not contain a 'solution' object.");
+        }
+
+        string baseDirectory = slnfDirectory;
+        if (solutionObj.TryGetProperty("path", out System.Text.Json.JsonElement solPathElem) &&
+            solPathElem.ValueKind == System.Text.Json.JsonValueKind.String &&
+            !string.IsNullOrWhiteSpace(solPathElem.GetString()))
+        {
+            string resolvedSolPath = Path.GetFullPath(Path.Combine(slnfDirectory, solPathElem.GetString()!));
+            string? resolvedSolDir = Path.GetDirectoryName(resolvedSolPath);
+            if (!string.IsNullOrWhiteSpace(resolvedSolDir))
+            {
+                baseDirectory = resolvedSolDir;
+            }
+        }
+
+        List<string> projectPaths = new();
+        if (solutionObj.TryGetProperty("projects", out System.Text.Json.JsonElement projectsElem) &&
+            projectsElem.ValueKind == System.Text.Json.JsonValueKind.Array)
+        {
+            foreach (System.Text.Json.JsonElement item in projectsElem.EnumerateArray())
+            {
+                if (item.ValueKind == System.Text.Json.JsonValueKind.String &&
+                    !string.IsNullOrWhiteSpace(item.GetString()))
+                {
+                    string normalizedRel = item.GetString()!.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+                    projectPaths.Add(Path.GetFullPath(Path.Combine(baseDirectory, normalizedRel)));
+                }
+            }
+        }
+
+        string[] distinctProjects = projectPaths
+            .Distinct(PathComparer)
+            .OrderBy(path => path, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (distinctProjects.Length == 0)
+        {
+            throw new InvalidOperationException($".slnf file '{fullPath}' did not contain any 'solution.projects' entries.");
+        }
+
+        Solution? last = null;
+        HashSet<string> loaded = new(PathComparer);
+        foreach (string projectPath in distinctProjects)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (loaded.Contains(projectPath))
+            {
+                continue;
+            }
+
+            try
+            {
+                Project project = await workspace.OpenProjectAsync(projectPath, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+                last = project.Solution;
+                foreach (Project loadedProject in last.Projects)
+                {
+                    if (!string.IsNullOrWhiteSpace(loadedProject.FilePath))
+                    {
+                        loaded.Add(Path.GetFullPath(loadedProject.FilePath));
+                    }
+                }
+            }
+            catch (Exception ex) when (ex.Message.Contains("already part of the workspace", StringComparison.OrdinalIgnoreCase))
+            {
                 loaded.Add(projectPath);
             }
         }

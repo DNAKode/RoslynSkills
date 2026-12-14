@@ -1297,7 +1297,8 @@ internal static class Program
             WorkspaceHandle: freshness.WorkspaceHandle,
             WorkspaceKind: hosted.Workspace.WorkspaceKind,
             SolutionScoped: string.Equals(hosted.Workspace.WorkspaceKind, "solution", StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(hosted.Workspace.WorkspaceKind, "slnx", StringComparison.OrdinalIgnoreCase),
+                            string.Equals(hosted.Workspace.WorkspaceKind, "slnx", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(hosted.Workspace.WorkspaceKind, "slnf", StringComparison.OrdinalIgnoreCase),
             ResolutionSource: "workspace_handle",
             RefreshPolicy: freshness.RefreshPolicy,
             RefreshAction: freshness.RefreshAction,
