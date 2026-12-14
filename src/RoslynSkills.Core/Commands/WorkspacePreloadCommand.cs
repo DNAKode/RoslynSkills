@@ -72,7 +72,8 @@ public sealed class WorkspacePreloadCommand : IAgentCommand
 
         if (requireSolution &&
             !string.Equals(loaded.Workspace.WorkspaceKind, "solution", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(loaded.Workspace.WorkspaceKind, "slnx", StringComparison.OrdinalIgnoreCase))
+            !string.Equals(loaded.Workspace.WorkspaceKind, "slnx", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(loaded.Workspace.WorkspaceKind, "slnf", StringComparison.OrdinalIgnoreCase))
         {
             return new CommandExecutionResult(
                 null,
@@ -86,6 +87,9 @@ public sealed class WorkspacePreloadCommand : IAgentCommand
 
         IWorkspaceHostStore workspaceStore = WorkspaceHostStoreProvider.Current;
         HostedWorkspace hosted = workspaceStore.Add(loaded.Workspace, mode, includeGenerated, maxFiles);
+        // Warm the pure-text overlay trigram + token index synchronously (~25-60 ms) so the very first
+        // search_text or --symbol query after preload hits the in-memory index with zero cold stall.
+        hosted.OverlayIndex.Warm(loaded.Workspace, cancellationToken);
         HotWorkspaceWarmup.Start(hosted);
         bool warmupTimedOut = false;
         if (waitWarmup)
@@ -121,7 +125,8 @@ public sealed class WorkspacePreloadCommand : IAgentCommand
             workspace_kind = loaded.Workspace.WorkspaceKind,
             project_scoped = string.Equals(loaded.Workspace.WorkspaceKind, "project", StringComparison.OrdinalIgnoreCase),
             solution_scoped = string.Equals(loaded.Workspace.WorkspaceKind, "solution", StringComparison.OrdinalIgnoreCase) ||
-                              string.Equals(loaded.Workspace.WorkspaceKind, "slnx", StringComparison.OrdinalIgnoreCase),
+                              string.Equals(loaded.Workspace.WorkspaceKind, "slnx", StringComparison.OrdinalIgnoreCase) ||
+                              string.Equals(loaded.Workspace.WorkspaceKind, "slnf", StringComparison.OrdinalIgnoreCase),
             projects_loaded = loaded.Workspace.ProjectCount,
             documents_loaded = loaded.Workspace.DocumentCount,
             tracked_paths = hosted.TrackedPaths.Count,

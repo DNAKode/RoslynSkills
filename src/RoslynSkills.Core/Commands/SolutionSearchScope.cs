@@ -75,14 +75,45 @@ internal static class SolutionSearchScope
         CancellationToken cancellationToken)
     {
         List<Project> projects = SelectProjects(solution, anchorProject, target);
+        Compilation?[] compilations = new Compilation?[projects.Count];
+        if (projects.Count == 1)
+        {
+            compilations[0] = await projects[0].GetCompilationAsync(cancellationToken).ConfigureAwait(false);
+        }
+        else if (projects.Count > 1)
+        {
+            int maxParallel = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+            using SemaphoreSlim gate = new(maxParallel, maxParallel);
+            Task[] tasks = new Task[projects.Count];
+            for (int i = 0; i < projects.Count; i++)
+            {
+                int index = i;
+                Project proj = projects[index];
+                tasks[index] = Task.Run(async () =>
+                {
+                    await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        compilations[index] = await proj.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        gate.Release();
+                    }
+                }, cancellationToken);
+            }
+
+            await Task.WhenAll(tasks).ConfigureAwait(false);
+        }
+
         List<SearchUnit> units = new();
         HashSet<string> seenPaths = new(PathComparer);
         int searchedProjects = 0;
 
-        foreach (Project project in projects)
+        for (int i = 0; i < projects.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
+            Compilation? compilation = compilations[i];
             if (compilation is null)
             {
                 continue;

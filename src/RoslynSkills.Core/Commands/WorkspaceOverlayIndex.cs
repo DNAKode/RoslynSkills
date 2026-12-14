@@ -304,6 +304,41 @@ internal sealed class WorkspaceOverlayIndex
     }
 
     /// <summary>
+    /// Fast, non-blocking lookup of synced document paths containing word/identifier <paramref name="token"/>
+    /// (case-insensitive). Returns <see langword="null"/> when the index is not yet synced to <paramref name="workspace"/>.
+    /// </summary>
+    public HashSet<string>? TryFindPathsContainingToken(StaticAnalysisWorkspace workspace, string token)
+    {
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return null;
+        }
+
+        string key = token.ToLowerInvariant();
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_syncedWorkspace, workspace) || _activeDocumentCount == 0)
+            {
+                return null;
+            }
+
+            HashSet<string> paths = new(PathComparer);
+            if (_tokenPostings.TryGetValue(key, out HashSet<int>? docIds))
+            {
+                foreach (int docId in docIds)
+                {
+                    if (docId >= 0 && docId < _docs.Count && _docs[docId] is { } doc)
+                    {
+                        paths.Add(doc.FilePath);
+                    }
+                }
+            }
+
+            return paths;
+        }
+    }
+
+    /// <summary>
     /// Returns candidate <see cref="OverlayDocumentEntry"/> items that may match at least one of
     /// <paramref name="patterns"/>, narrowed via trigram and/or token posting intersection.
     /// </summary>

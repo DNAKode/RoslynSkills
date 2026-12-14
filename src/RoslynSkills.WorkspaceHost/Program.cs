@@ -1212,6 +1212,9 @@ internal static class Program
             return;
         }
 
+        bool yieldWarmup = !commandId.StartsWith("workspace.", StringComparison.Ordinal);
+        using IDisposable? foregroundGuard = yieldWarmup ? HotWorkspaceWarmup.EnterForegroundWork() : null;
+
         Stopwatch freshnessTimer = Stopwatch.StartNew();
         HotWorkspaceFreshnessResult? freshness = await EnsureHotWorkspaceFreshAsync(
             command,

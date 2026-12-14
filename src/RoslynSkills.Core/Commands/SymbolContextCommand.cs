@@ -305,10 +305,13 @@ public sealed class SymbolContextCommand : IAgentCommand
         if (supportsCallGraph && solution is not null && ((includeCallers && maxCallers > 0) || (includeCallees && maxCallees > 0)))
         {
             ISymbol normalizedAnchor = CallHierarchyCommand.NormalizeGraphSymbol(targetSymbol);
+            // Narrow call-graph project compilation to the defining project and its transitive dependents unless
+            // the member overrides/implements an upstream type/interface member (whose callers may sit in sibling projects).
+            ISymbol? scopeTarget = CanNarrowCallGraphScope(normalizedAnchor) ? normalizedAnchor : null;
             SearchScope scope = await SolutionSearchScope.ResolveForSolutionAsync(
                 solution,
                 anchorProject: null,
-                target: null,
+                target: scopeTarget,
                 includeGenerated: false,
                 cancellationToken).ConfigureAwait(false);
             CallHierarchyCommand.CallGraph graph = CallHierarchyCommand.CallGraph.Create(
@@ -495,6 +498,65 @@ public sealed class SymbolContextCommand : IAgentCommand
                WorkspaceHostStoreProvider.Current.TryGet(workspaceHandle, out HostedWorkspace? hosted) &&
                hosted is not null &&
                hosted.Workspace.TryGetTreeByPath(filePath, out _);
+    }
+
+    private static bool CanNarrowCallGraphScope(ISymbol symbol)
+    {
+        if (symbol.IsOverride || symbol.IsAbstract || symbol.IsVirtual)
+        {
+            return false;
+        }
+
+        INamedTypeSymbol? containing = symbol.ContainingType;
+        if (containing is null || containing.TypeKind == TypeKind.Interface)
+        {
+            return false;
+        }
+
+        if (symbol is IMethodSymbol method)
+        {
+            if (method.ExplicitInterfaceImplementations.Length > 0)
+            {
+                return false;
+            }
+
+            if (method.MethodKind == MethodKind.Ordinary && !method.IsStatic)
+            {
+                foreach (INamedTypeSymbol iface in containing.AllInterfaces)
+                {
+                    foreach (ISymbol member in iface.GetMembers(method.Name))
+                    {
+                        if (SymbolEqualityComparer.Default.Equals(containing.FindImplementationForInterfaceMember(member), method))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        else if (symbol is IPropertySymbol property)
+        {
+            if (property.ExplicitInterfaceImplementations.Length > 0)
+            {
+                return false;
+            }
+
+            if (!property.IsStatic)
+            {
+                foreach (INamedTypeSymbol iface in containing.AllInterfaces)
+                {
+                    foreach (ISymbol member in iface.GetMembers(property.Name))
+                    {
+                        if (SymbolEqualityComparer.Default.Equals(containing.FindImplementationForInterfaceMember(member), property))
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        return true;
     }
 
     private static string SingleLinePreview(string? snippet)

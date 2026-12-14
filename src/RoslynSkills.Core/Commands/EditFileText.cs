@@ -18,7 +18,8 @@ internal sealed record AtomicFileWrite(
     string UpdatedText,
     Encoding Encoding,
     byte[] OriginalBytes,
-    string ExpectedOriginalSha256);
+    string ExpectedOriginalSha256,
+    bool IsNewFile = false);
 
 internal sealed record AtomicBatchWriteResult(
     bool Succeeded,
@@ -192,11 +193,17 @@ internal static class EditFileText
 
         try
         {
-            // Phase 1: Stage all temp files in target directories.
+            // Phase 1: Stage all temp files in target directories (creating parent directories for new files).
             foreach (AtomicFileWrite write in writes)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 string normalizedPath = Path.GetFullPath(write.FilePath);
+                string? directory = Path.GetDirectoryName(normalizedPath);
+                if (!string.IsNullOrWhiteSpace(directory) && !Directory.Exists(directory))
+                {
+                    Directory.CreateDirectory(directory);
+                }
+
                 byte[] output = EncodeContent(write.UpdatedText, write.Encoding);
                 string tempPath = BuildSiblingTempPath(normalizedPath);
                 await using (FileStream fs = new(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, bufferSize: 8192, useAsync: true))
@@ -208,11 +215,30 @@ internal static class EditFileText
                 staged.Add((write, tempPath));
             }
 
-            // Phase 2: Re-verify disk SHA-256 right before replacing any file to detect concurrent external edits.
+            // Phase 2: Re-verify disk SHA-256 (or non-existence for new files) right before replacing any file.
             foreach ((AtomicFileWrite write, _) in staged)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 string normalizedPath = Path.GetFullPath(write.FilePath);
+                if (write.IsNewFile)
+                {
+                    if (File.Exists(normalizedPath))
+                    {
+                        return new AtomicBatchWriteResult(
+                            Succeeded: false,
+                            ErrorCode: "file_already_exists",
+                            ErrorMessage: $"Target file '{normalizedPath}' was created externally before transaction commit. Aborted before writing any file.",
+                            FailedFilePath: normalizedPath,
+                            ExpectedSha256: null,
+                            ActualSha256: TryComputeFileSha256(normalizedPath),
+                            WrittenPaths: Array.Empty<string>(),
+                            RolledBackPaths: Array.Empty<string>(),
+                            RollbackErrors: Array.Empty<string>());
+                    }
+
+                    continue;
+                }
+
                 string? currentDiskSha = TryComputeFileSha256(normalizedPath);
                 if (currentDiskSha is null ||
                     !string.Equals(currentDiskSha, write.ExpectedOriginalSha256, StringComparison.OrdinalIgnoreCase))
@@ -248,8 +274,17 @@ internal static class EditFileText
                         AtomicFileWrite prior = committed[i];
                         try
                         {
-                            await WriteBytesAtomicAsync(Path.GetFullPath(prior.FilePath), prior.OriginalBytes, CancellationToken.None).ConfigureAwait(false);
-                            rolledBack.Add(Path.GetFullPath(prior.FilePath));
+                            string priorPath = Path.GetFullPath(prior.FilePath);
+                            if (prior.IsNewFile)
+                            {
+                                TryDeleteQuietly(priorPath);
+                            }
+                            else
+                            {
+                                await WriteBytesAtomicAsync(priorPath, prior.OriginalBytes, CancellationToken.None).ConfigureAwait(false);
+                            }
+
+                            rolledBack.Add(priorPath);
                         }
                         catch (Exception rbEx)
                         {

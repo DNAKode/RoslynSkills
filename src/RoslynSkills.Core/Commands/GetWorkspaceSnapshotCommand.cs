@@ -291,25 +291,69 @@ public sealed class GetWorkspaceSnapshotCommand : IAgentCommand
         int unresolvedSelectedProjectCount = 0;
         int totalCandidateFiles = 0;
 
-        foreach (ProjectSelection selection in selectedProjects)
+        ProjectEvaluationResult?[] evaluatedProjects = new ProjectEvaluationResult?[selectedProjects.Count];
+        if (selectedProjects.Count == 1)
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            Project project = selection.Project;
-            Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
-            if (compilation is null)
+            evaluatedProjects[0] = await EvaluateProjectSelectionAsync(
+                    selectedProjects[0],
+                    resolved.UnresolvedProjects,
+                    effectiveDirectoryPath,
+                    explicitFileSet,
+                    recursive,
+                    includeGenerated,
+                    severityFilter,
+                    diagnosticIdFilter,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            int maxParallelProjects = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+            using SemaphoreSlim projectGate = new(maxParallelProjects, maxParallelProjects);
+            Task[] evalTasks = new Task[selectedProjects.Count];
+            for (int i = 0; i < selectedProjects.Count; i++)
+            {
+                int index = i;
+                ProjectSelection selection = selectedProjects[index];
+                evalTasks[index] = Task.Run(async () =>
+                {
+                    await projectGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    try
+                    {
+                        evaluatedProjects[index] = await EvaluateProjectSelectionAsync(
+                                selection,
+                                resolved.UnresolvedProjects,
+                                effectiveDirectoryPath,
+                                explicitFileSet,
+                                recursive,
+                                includeGenerated,
+                                severityFilter,
+                                diagnosticIdFilter,
+                                cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        projectGate.Release();
+                    }
+                }, cancellationToken);
+            }
+
+            await Task.WhenAll(evalTasks).ConfigureAwait(false);
+        }
+
+        foreach (ProjectEvaluationResult? eval in evaluatedProjects)
+        {
+            if (eval is null)
             {
                 continue;
             }
 
-            IReadOnlyList<string> projectIssues = WorkspaceProjectResolution.ResolveProjectIssues(
-                resolved.UnresolvedProjects,
-                project,
-                compilation);
-            bool projectResolved = projectIssues.Count == 0;
-            if (!projectResolved)
+            skippedGeneratedFiles += eval.SkippedGeneratedFiles;
+            if (!eval.ProjectResolved)
             {
                 unresolvedSelectedProjectCount++;
-                foreach (string issue in projectIssues)
+                foreach (string issue in eval.ProjectIssues)
                 {
                     if (seenProjectIssues.Add(issue))
                     {
@@ -318,71 +362,15 @@ public sealed class GetWorkspaceSnapshotCommand : IAgentCommand
                 }
             }
 
-            HashSet<string> projectTargetFiles = CollectProjectTargetFiles(
-                project,
-                selection.WholeProject,
-                effectiveDirectoryPath,
-                explicitFileSet,
-                recursive,
-                includeGenerated,
-                ref skippedGeneratedFiles);
-
-            totalCandidateFiles += projectTargetFiles.Count;
-            foreach (string path in projectTargetFiles)
+            totalCandidateFiles += eval.TargetFiles.Count;
+            foreach (string path in eval.TargetFiles)
             {
                 analyzedFilePaths.Add(path);
             }
 
-            bool includeProjectLevelDiagnostics = selection.WholeProject && explicitFileSet.Count == 0;
-            List<Diagnostic> projectRawDiagnostics = new();
-            foreach (Diagnostic diagnostic in compilation.GetDiagnostics(cancellationToken))
-            {
-                if (diagnostic.IsSuppressed)
-                {
-                    continue;
-                }
-
-                if (IsDiagnosticInProjectScope(
-                        diagnostic,
-                        selection.WholeProject,
-                        includeProjectLevelDiagnostics,
-                        includeGenerated,
-                        projectTargetFiles))
-                {
-                    projectRawDiagnostics.Add(diagnostic);
-                }
-            }
-
-            NormalizedDiagnostic[] projectNormalized = CompilationDiagnostics.Normalize(projectRawDiagnostics);
-            normalizedAllList.AddRange(projectNormalized);
-
-            List<NormalizedDiagnostic> projectFiltered = projectNormalized
-                .Where(d => severityFilter.Contains(NormalizeSeverity(d.severity)))
-                .Where(d => diagnosticIdFilter.Count == 0 || diagnosticIdFilter.Contains(d.id))
-                .ToList();
-            filteredDiagnostics.AddRange(projectFiltered);
-
-            SeverityCounts projectCounts = CountBySeverity(projectFiltered);
-            string[] projectTopIds = projectFiltered
-                .GroupBy(d => d.id, StringComparer.OrdinalIgnoreCase)
-                .OrderByDescending(g => g.Count())
-                .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
-                .Take(5)
-                .Select(g => g.Key)
-                .ToArray();
-
-            projectResults.Add(new SnapshotProjectResult(
-                project_name: project.Name,
-                project_path: project.FilePath,
-                project_resolved: projectResolved,
-                project_resolution_issues: projectIssues,
-                analyzed_files: projectTargetFiles.Count,
-                total: projectFiltered.Count,
-                errors: projectCounts.Errors,
-                warnings: projectCounts.Warnings,
-                info: projectCounts.Info,
-                hidden: projectCounts.Hidden,
-                top_diagnostic_ids: projectTopIds));
+            normalizedAllList.AddRange(eval.NormalizedAll);
+            filteredDiagnostics.AddRange(eval.Filtered);
+            projectResults.Add(eval.ProjectResult);
         }
 
         if (projectResults.Count == 0)
@@ -934,7 +922,8 @@ public sealed class GetWorkspaceSnapshotCommand : IAgentCommand
         {
             string ext = Path.GetExtension(effectiveWorkspacePath);
             if (string.Equals(ext, ".sln", StringComparison.OrdinalIgnoreCase) ||
-                string.Equals(ext, ".slnx", StringComparison.OrdinalIgnoreCase))
+                string.Equals(ext, ".slnx", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(ext, ".slnf", StringComparison.OrdinalIgnoreCase))
             {
                 return PathComparer.Equals(Path.GetFullPath(effectiveWorkspacePath), Path.GetFullPath(hotWorkspace.ResolvedWorkspacePath));
             }
@@ -1051,14 +1040,19 @@ public sealed class GetWorkspaceSnapshotCommand : IAgentCommand
             .ThenBy(project => project.Name, StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
-        // Explicit single project file (.csproj / .vbproj): analyze only that project.
+        // Explicit single project file (.csproj / .vbproj): analyze only that project,
+        // still honoring directory_path subfolder narrowing when supplied.
         if (!string.IsNullOrWhiteSpace(effectiveWorkspacePath) &&
             File.Exists(effectiveWorkspacePath) &&
             (effectiveWorkspacePath.EndsWith(".csproj", StringComparison.OrdinalIgnoreCase) ||
              effectiveWorkspacePath.EndsWith(".vbproj", StringComparison.OrdinalIgnoreCase)))
         {
             string targetProjectPath = Path.GetFullPath(effectiveWorkspacePath);
-            bool wholeProject = explicitFileSet.Count == 0;
+            string? projectDir = Path.GetDirectoryName(targetProjectPath);
+            bool directoryCoversWholeProject = string.IsNullOrWhiteSpace(effectiveDirectoryPath) ||
+                (!string.IsNullOrWhiteSpace(projectDir) &&
+                 IsPathUnderDirectory(NormalizeDirectoryPath(projectDir), effectiveDirectoryPath, recursive));
+            bool wholeProject = explicitFileSet.Count == 0 && directoryCoversWholeProject && (recursive || string.IsNullOrWhiteSpace(effectiveDirectoryPath));
             return allProjects
                 .Where(project => !string.IsNullOrWhiteSpace(project.FilePath) &&
                                   PathComparer.Equals(Path.GetFullPath(project.FilePath), targetProjectPath))
@@ -1699,5 +1693,161 @@ public sealed class GetWorkspaceSnapshotCommand : IAgentCommand
         }
 
         return suggestions.ToArray();
+    }
+
+    private sealed record ProjectEvaluationResult(
+        SnapshotProjectResult ProjectResult,
+        IReadOnlyList<NormalizedDiagnostic> NormalizedAll,
+        IReadOnlyList<NormalizedDiagnostic> Filtered,
+        HashSet<string> TargetFiles,
+        bool ProjectResolved,
+        IReadOnlyList<string> ProjectIssues,
+        int SkippedGeneratedFiles);
+
+    private static async Task<ProjectEvaluationResult?> EvaluateProjectSelectionAsync(
+        ProjectSelection selection,
+        IReadOnlyList<UnresolvedProjectInfo> unresolvedProjects,
+        string? effectiveDirectoryPath,
+        HashSet<string> explicitFileSet,
+        bool recursive,
+        bool includeGenerated,
+        HashSet<string> severityFilter,
+        HashSet<string> diagnosticIdFilter,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Project project = selection.Project;
+        Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
+        if (compilation is null)
+        {
+            return null;
+        }
+
+        IReadOnlyList<string> projectIssues = WorkspaceProjectResolution.ResolveProjectIssues(
+            unresolvedProjects,
+            project,
+            compilation);
+        bool projectResolved = projectIssues.Count == 0;
+
+        int skippedGenerated = 0;
+        HashSet<string> projectTargetFiles = CollectProjectTargetFiles(
+            project,
+            selection.WholeProject,
+            effectiveDirectoryPath,
+            explicitFileSet,
+            recursive,
+            includeGenerated,
+            ref skippedGenerated);
+
+        bool includeProjectLevelDiagnostics = selection.WholeProject && explicitFileSet.Count == 0;
+        List<Diagnostic> projectRawDiagnostics = new();
+
+        IEnumerable<Diagnostic>? scopedDiagnostics = TryCollectScopedTreeDiagnostics(
+            compilation,
+            selection.WholeProject,
+            includeProjectLevelDiagnostics,
+            projectTargetFiles,
+            cancellationToken);
+
+        foreach (Diagnostic diagnostic in scopedDiagnostics ?? compilation.GetDiagnostics(cancellationToken))
+        {
+            if (diagnostic.IsSuppressed)
+            {
+                continue;
+            }
+
+            if (IsDiagnosticInProjectScope(
+                    diagnostic,
+                    selection.WholeProject,
+                    includeProjectLevelDiagnostics,
+                    includeGenerated,
+                    projectTargetFiles))
+            {
+                projectRawDiagnostics.Add(diagnostic);
+            }
+        }
+
+        NormalizedDiagnostic[] projectNormalized = CompilationDiagnostics.Normalize(projectRawDiagnostics);
+        List<NormalizedDiagnostic> projectFiltered = projectNormalized
+            .Where(d => severityFilter.Contains(NormalizeSeverity(d.severity)))
+            .Where(d => diagnosticIdFilter.Count == 0 || diagnosticIdFilter.Contains(d.id))
+            .ToList();
+
+        SeverityCounts projectCounts = CountBySeverity(projectFiltered);
+        string[] projectTopIds = projectFiltered
+            .GroupBy(d => d.id, StringComparer.OrdinalIgnoreCase)
+            .OrderByDescending(g => g.Count())
+            .ThenBy(g => g.Key, StringComparer.OrdinalIgnoreCase)
+            .Take(5)
+            .Select(g => g.Key)
+            .ToArray();
+
+        SnapshotProjectResult projectResult = new(
+            project_name: project.Name,
+            project_path: project.FilePath,
+            project_resolved: projectResolved,
+            project_resolution_issues: projectIssues,
+            analyzed_files: projectTargetFiles.Count,
+            total: projectFiltered.Count,
+            errors: projectCounts.Errors,
+            warnings: projectCounts.Warnings,
+            info: projectCounts.Info,
+            hidden: projectCounts.Hidden,
+            top_diagnostic_ids: projectTopIds);
+
+        return new ProjectEvaluationResult(
+            ProjectResult: projectResult,
+            NormalizedAll: projectNormalized,
+            Filtered: projectFiltered,
+            TargetFiles: projectTargetFiles,
+            ProjectResolved: projectResolved,
+            ProjectIssues: projectIssues,
+            SkippedGeneratedFiles: skippedGenerated);
+    }
+
+    /// <summary>
+    /// Fast path for file-set or subfolder snapshots inside a larger project: evaluates only the target syntax trees
+    /// via <see cref="Compilation.GetSemanticModel"/> instead of compiling every method body in the project.
+    /// Returns <see langword="null"/> when whole-project diagnostics are required or most of the project is in scope.
+    /// </summary>
+    private static IReadOnlyList<Diagnostic>? TryCollectScopedTreeDiagnostics(
+        Compilation compilation,
+        bool wholeProject,
+        bool includeProjectLevelDiagnostics,
+        HashSet<string> projectTargetFiles,
+        CancellationToken cancellationToken)
+    {
+        if (wholeProject || includeProjectLevelDiagnostics || projectTargetFiles.Count == 0)
+        {
+            return null;
+        }
+
+        List<SyntaxTree> targetTrees = new(projectTargetFiles.Count);
+        int totalTrees = 0;
+        foreach (SyntaxTree tree in compilation.SyntaxTrees)
+        {
+            totalTrees++;
+            if (!string.IsNullOrWhiteSpace(tree.FilePath) &&
+                projectTargetFiles.Contains(Path.GetFullPath(tree.FilePath)))
+            {
+                targetTrees.Add(tree);
+            }
+        }
+
+        // Only take the per-tree path when analyzing a proper subset (< 60% of the project's trees).
+        if (targetTrees.Count == 0 || targetTrees.Count * 5 >= totalTrees * 3)
+        {
+            return null;
+        }
+
+        List<Diagnostic> collected = new();
+        foreach (SyntaxTree tree in targetTrees)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            SemanticModel model = compilation.GetSemanticModel(tree);
+            collected.AddRange(model.GetDiagnostics(cancellationToken: cancellationToken));
+        }
+
+        return collected;
     }
 }

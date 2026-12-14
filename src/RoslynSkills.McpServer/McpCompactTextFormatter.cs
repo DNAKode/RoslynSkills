@@ -60,6 +60,11 @@ internal static class McpCompactTextFormatter
                 "edit.update_usings" => FormatEditGeneric("edit.update_usings", data, envelope, baseRoot),
                 "daemon.list" => FormatDaemonList(data, envelope),
                 "daemon.stop" => FormatDaemonStop(data, envelope),
+                "workspace.preload" or "workspace.use" => FormatWorkspacePreload(data, envelope, baseRoot),
+                "workspace.status" => FormatWorkspaceStatus(data, envelope, baseRoot),
+                "workspace.refresh" => FormatWorkspaceRefresh(data, envelope, baseRoot),
+                "workspace.list" => FormatWorkspaceList(data, envelope, baseRoot),
+                "workspace.close" => FormatWorkspaceClose(data, envelope),
                 _ => null,
             };
 
@@ -303,11 +308,6 @@ internal static class McpCompactTextFormatter
     {
         StringBuilder sb = new();
         string? sym = null;
-        if (data.TryGetProperty("symbol", out JsonElement symObj) && symObj.ValueKind == JsonValueKind.Object)
-        {
-            sym = ShortSymbol(Str(symObj, "symbol_display") ?? Str(symObj, "name"));
-        }
-
         string? file = Str(data, "file_path");
         string? sha = Str(data, "file_sha256");
         string? mode = Str(data, "mode");
@@ -317,11 +317,31 @@ internal static class McpCompactTextFormatter
         string? text = null;
         bool truncated = false;
 
+        if (data.TryGetProperty("member", out JsonElement memberObj) && memberObj.ValueKind == JsonValueKind.Object)
+        {
+            sym = ShortSymbol(Str(memberObj, "symbol_display") ?? Str(memberObj, "member_name"));
+            startLine = Int(memberObj, "source_start_line") ?? Int(memberObj, "declaration_start_line");
+            endLine = Int(memberObj, "source_end_line") ?? Int(memberObj, "declaration_end_line");
+            lineCount = Int(memberObj, "source_line_count");
+        }
+
+        if (sym is null && data.TryGetProperty("symbol", out JsonElement symObj) && symObj.ValueKind == JsonValueKind.Object)
+        {
+            sym = ShortSymbol(Str(symObj, "symbol_display") ?? Str(symObj, "name"));
+        }
+
+        if (data.TryGetProperty("query", out JsonElement queryObj) && queryObj.ValueKind == JsonValueKind.Object)
+        {
+            file ??= Str(queryObj, "file_path");
+            mode ??= Str(queryObj, "mode");
+            sym ??= ShortSymbol(Str(queryObj, "symbol") ?? Str(queryObj, "member_name"));
+        }
+
         if (data.TryGetProperty("source", out JsonElement src) && src.ValueKind == JsonValueKind.Object)
         {
-            startLine = Int(src, "start_line");
-            endLine = Int(src, "end_line");
-            lineCount = Int(src, "line_count");
+            startLine ??= Int(src, "start_line");
+            endLine ??= Int(src, "end_line");
+            lineCount ??= Int(src, "line_count");
             text = Str(src, "text") ?? Str(src, "content");
             truncated = Bool(src, "truncated") == true;
             file ??= Str(src, "file_path");
@@ -329,8 +349,8 @@ internal static class McpCompactTextFormatter
         }
         else
         {
-            startLine = Int(data, "start_line");
-            endLine = Int(data, "end_line");
+            startLine ??= Int(data, "start_line");
+            endLine ??= Int(data, "end_line");
             text = Str(data, "content") ?? Str(data, "text");
         }
 
@@ -507,15 +527,18 @@ internal static class McpCompactTextFormatter
         }
 
         // Callers
+        HashSet<string>? callerLineKeys = null;
         if (data.TryGetProperty("callers", out JsonElement callers) && callers.ValueKind == JsonValueKind.Object &&
             callers.TryGetProperty("items", out JsonElement callerItems) && callerItems.ValueKind == JsonValueKind.Array && callerItems.GetArrayLength() > 0)
         {
+            callerLineKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int total = Int(callers, "total_count") ?? callerItems.GetArrayLength();
             sb.AppendLine().Append("Callers (").Append(callerItems.GetArrayLength()).Append('/').Append(total).Append("):");
             foreach (JsonElement item in callerItems.EnumerateArray())
             {
                 string who = ShortSymbol(Str(item, "caller")) ?? "?";
                 string loc = FormatLoc(Str(item, "file_path"), Int(item, "line"), null, baseRoot);
+                callerLineKeys.Add(loc);
                 string prev = StripLeadingLineNumber(CleanOneLine(Str(item, "preview") ?? string.Empty));
                 sb.AppendLine().Append("  <- ").Append(who).Append(" (").Append(loc).Append(')');
                 if (!string.IsNullOrEmpty(prev))
@@ -557,20 +580,47 @@ internal static class McpCompactTextFormatter
             }
         }
 
-        // References
+        // References (skip lines already listed under Callers to avoid duplicate noise)
         if (data.TryGetProperty("references", out JsonElement refs) && refs.ValueKind == JsonValueKind.Object &&
             refs.TryGetProperty("matches", out JsonElement refItems) && refItems.ValueKind == JsonValueKind.Array && refItems.GetArrayLength() > 0)
         {
             int total = Int(refs, "total_matches") ?? Int(refs, "total_returned") ?? refItems.GetArrayLength();
-            sb.AppendLine().Append("References (").Append(refItems.GetArrayLength()).Append('/').Append(total).Append("):");
+            List<JsonElement> uniqueRefs = new();
+            int dedupedCount = 0;
             foreach (JsonElement item in refItems.EnumerateArray())
             {
-                string loc = FormatLoc(Str(item, "file_path"), Int(item, "line"), Int(item, "column"), baseRoot);
-                string prev = StripLeadingLineNumber(CleanOneLine(Str(item, "preview") ?? Str(item, "line_text") ?? string.Empty));
-                sb.AppendLine().Append("  ").Append(loc);
-                if (!string.IsNullOrEmpty(prev))
+                string lineKey = FormatLoc(Str(item, "file_path"), Int(item, "line"), null, baseRoot);
+                if (callerLineKeys is not null && callerLineKeys.Contains(lineKey))
                 {
-                    sb.Append(' ').Append(Truncate(prev, 110));
+                    dedupedCount++;
+                    continue;
+                }
+
+                uniqueRefs.Add(item);
+            }
+
+            if (uniqueRefs.Count == 0 && dedupedCount > 0)
+            {
+                sb.AppendLine().Append("References (").Append(total).Append(" total; all shown in Callers)");
+            }
+            else
+            {
+                sb.AppendLine().Append("References (").Append(uniqueRefs.Count).Append('/').Append(total);
+                if (dedupedCount > 0)
+                {
+                    sb.Append("; ").Append(dedupedCount).Append(" in Callers");
+                }
+
+                sb.Append("):");
+                foreach (JsonElement item in uniqueRefs)
+                {
+                    string loc = FormatLoc(Str(item, "file_path"), Int(item, "line"), Int(item, "column"), baseRoot);
+                    string prev = StripLeadingLineNumber(CleanOneLine(Str(item, "preview") ?? Str(item, "line_text") ?? string.Empty));
+                    sb.AppendLine().Append("  ").Append(loc);
+                    if (!string.IsNullOrEmpty(prev))
+                    {
+                        sb.Append(' ').Append(Truncate(prev, 110));
+                    }
                 }
             }
         }
@@ -1033,9 +1083,16 @@ internal static class McpCompactTextFormatter
             foreach (JsonElement f in files.EnumerateArray())
             {
                 string fp = Rel(Str(f, "file_path") ?? "?", baseRoot);
+                bool created = Bool(f, "created") == true;
                 int cl = Int(f, "changed_line_count") ?? 0;
                 string? sha = Str(f, "current_sha256");
-                sb.AppendLine().Append("  - ").Append(fp).Append(" (").Append(cl).Append(" lines");
+                sb.AppendLine().Append("  - ").Append(fp);
+                if (created)
+                {
+                    sb.Append(" [created]");
+                }
+
+                sb.Append(" (").Append(cl).Append(" lines");
                 if (!string.IsNullOrWhiteSpace(sha))
                 {
                     sb.Append(", sha256=").Append(sha);
@@ -1129,6 +1186,98 @@ internal static class McpCompactTextFormatter
         bool stopped = Bool(data, "stopped") ?? true;
         string? root = Str(data, "repo_root");
         return $"daemon.stop (stopped={stopped}{(string.IsNullOrWhiteSpace(root) ? string.Empty : $", root={root}")}{FormatTimingSuffix(envelope)})";
+    }
+
+    private static string FormatWorkspacePreload(JsonElement data, CommandEnvelope envelope, string? baseRoot)
+    {
+        string path = Rel(Str(data, "resolved_workspace_path") ?? Str(data, "requested_workspace_path") ?? "?", baseRoot);
+        string kind = Str(data, "workspace_kind") ?? "?";
+        int projects = Int(data, "projects_loaded") ?? 0;
+        int docs = Int(data, "documents_loaded") ?? 0;
+        string? handle = Str(data, "workspace_handle");
+        string? warmupState = Str(data, "warmup_state");
+        int overlayDocs = data.TryGetProperty("overlay_index", out JsonElement ov) && ov.ValueKind == JsonValueKind.Object
+            ? Int(ov, "indexed_documents") ?? 0
+            : 0;
+        StringBuilder sb = new();
+        sb.Append("workspace.preload ok — ").Append(path).Append(" [").Append(kind).Append("] (")
+            .Append(projects).Append(" proj, ").Append(docs).Append(" docs");
+        if (overlayDocs > 0)
+        {
+            sb.Append(", overlay=").Append(overlayDocs);
+        }
+
+        if (!string.IsNullOrWhiteSpace(warmupState))
+        {
+            sb.Append(", warmup=").Append(warmupState);
+        }
+
+        if (!string.IsNullOrWhiteSpace(handle))
+        {
+            sb.Append(", handle=").Append(handle);
+        }
+
+        sb.Append(FormatTimingSuffix(envelope)).Append(')');
+        return sb.ToString();
+    }
+
+    private static string FormatWorkspaceStatus(JsonElement data, CommandEnvelope envelope, string? baseRoot)
+    {
+        string path = Rel(Str(data, "resolved_workspace_path") ?? "?", baseRoot);
+        string kind = Str(data, "workspace_kind") ?? "?";
+        int projects = Int(data, "projects_loaded") ?? 0;
+        int docs = Int(data, "documents_loaded") ?? 0;
+        bool dirty = Bool(data, "dirty") == true;
+        string? warmupPhase = data.TryGetProperty("warmup", out JsonElement w) && w.ValueKind == JsonValueKind.Object
+            ? $"{Str(w, "state") ?? "?"}/{Str(w, "phase") ?? "?"} ({Int(w, "projects_warmed") ?? 0}/{Int(w, "projects_total") ?? projects})"
+            : Str(data, "warmup_state");
+        StringBuilder sb = new();
+        sb.Append("workspace.status — ").Append(path).Append(" [").Append(kind).Append("] (")
+            .Append(projects).Append(" proj, ").Append(docs).Append(" docs, ")
+            .Append(dirty ? "dirty" : "clean");
+        if (!string.IsNullOrWhiteSpace(warmupPhase))
+        {
+            sb.Append(", warmup=").Append(warmupPhase);
+        }
+
+        sb.Append(FormatTimingSuffix(envelope)).Append(')');
+        return sb.ToString();
+    }
+
+    private static string FormatWorkspaceRefresh(JsonElement data, CommandEnvelope envelope, string? baseRoot)
+    {
+        string action = Str(data, "refresh_action") ?? "none";
+        bool dirtyAfter = Bool(data, "dirty_after") == true;
+        string path = Rel(Str(data, "resolved_workspace_path") ?? "?", baseRoot);
+        return $"workspace.refresh {action} — {path} ({(dirtyAfter ? "dirty" : "clean")}{FormatTimingSuffix(envelope)})";
+    }
+
+    private static string FormatWorkspaceList(JsonElement data, CommandEnvelope envelope, string? baseRoot)
+    {
+        int count = Int(data, "count") ?? 0;
+        StringBuilder sb = new();
+        sb.Append("workspace.list (").Append(count).Append(" loaded").Append(FormatTimingSuffix(envelope)).Append(')');
+        if (data.TryGetProperty("workspaces", out JsonElement list) && list.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement ws in list.EnumerateArray())
+            {
+                string path = Rel(Str(ws, "resolved_workspace_path") ?? "?", baseRoot);
+                string handle = Str(ws, "workspace_handle") ?? "?";
+                int projs = Int(ws, "projects_loaded") ?? 0;
+                int docs = Int(ws, "documents_loaded") ?? 0;
+                sb.AppendLine().Append("  - ").Append(handle).Append(' ').Append(path)
+                    .Append(" (").Append(projs).Append(" proj, ").Append(docs).Append(" docs)");
+            }
+        }
+
+        return sb.ToString();
+    }
+
+    private static string FormatWorkspaceClose(JsonElement data, CommandEnvelope envelope)
+    {
+        bool closed = Bool(data, "closed") ?? true;
+        string? handle = Str(data, "workspace_handle");
+        return $"workspace.close (closed={closed}{(string.IsNullOrWhiteSpace(handle) ? string.Empty : $", handle={handle}")}{FormatTimingSuffix(envelope)})";
     }
 
     private static string FormatCompactFallback(CommandEnvelope envelope, JsonElement data, JsonSerializerOptions jsonOptions)

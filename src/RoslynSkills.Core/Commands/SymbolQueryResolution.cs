@@ -185,7 +185,69 @@ internal static class SymbolQueryResolution
             byKey.TryAdd(key, candidate);
         }
 
-        Project[] projects = solution.Projects.ToArray();
+        Project[] allProjects = solution.Projects.ToArray();
+        string? parentLookupName = parsed.Segments.Length >= 2 ? StripGenericSuffix(parsed.Segments[^2]) : null;
+        string? parentQualified = parsed.Segments.Length >= 2
+            ? string.Join(".", parsed.Segments[..^1].Select(StripGenericSuffix))
+            : null;
+        bool lookupCtor = string.Equals(parsed.LookupName, ".ctor", StringComparison.Ordinal) ||
+                          string.Equals(parsed.LookupName, "ctor", StringComparison.OrdinalIgnoreCase);
+
+        // Fast candidate-project narrowing using the already-synced WorkspaceOverlayIndex token postings (~0.1 ms).
+        // Avoids forcing cold GetCompilationAsync across all 15-33 projects when only 1-2 projects mention the symbol.
+        // Falls back to remaining projects if the narrowed set returns no matches (e.g. source-generated declarations).
+        (Project[] primaryProjects, Project[] fallbackProjects) = PartitionProjectsByOverlay(
+            solution,
+            allProjects,
+            parsed.LookupName,
+            parentLookupName,
+            lookupCtor);
+
+        await SearchProjectsAsync(
+                primaryProjects,
+                parsed,
+                parentLookupName,
+                parentQualified,
+                lookupCtor,
+                TryAddCandidate,
+                byKey,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        if (byKey.Count == 0 && fallbackProjects.Length > 0)
+        {
+            await SearchProjectsAsync(
+                    fallbackProjects,
+                    parsed,
+                    parentLookupName,
+                    parentQualified,
+                    lookupCtor,
+                    TryAddCandidate,
+                    byKey,
+                    cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        return byKey.Values
+            .OrderBy(s => BuildDottedSymbolName(s), StringComparer.Ordinal)
+            .ThenBy(s => s.ToDisplayString(), StringComparer.Ordinal)
+            .ToList();
+    }
+
+    private static async Task SearchProjectsAsync(
+        Project[] projects,
+        ParsedSymbolQuery parsed,
+        string? parentLookupName,
+        string? parentQualified,
+        bool lookupCtor,
+        Action<ISymbol> tryAddCandidate,
+        Dictionary<string, ISymbol> byKey,
+        CancellationToken cancellationToken)
+    {
+        if (projects.Length == 0)
+        {
+            return;
+        }
 
         // Per-compilation SymbolNameIndex: dictionary lookups instead of scanning SymbolFinder.FindDeclarationsAsync
         // (~110-290 ms on a 33-project solution). Compilations of untouched projects are cached by the solution, so a
@@ -202,22 +264,15 @@ internal static class SymbolQueryResolution
         {
             foreach (ISymbol candidate in index.FindDeclared(parsed.LookupName))
             {
-                TryAddCandidate(candidate);
+                tryAddCandidate(candidate);
             }
         }
 
         // 2. Member lookup via the containing type. The declaration index omits synthesized properties generated from
         //    positional record parameters (e.g. `record DeferredCatalogCommit(..., Kind = ...)`), primary constructor
         //    members, and constructors referenced via `.ctor`.
-        string? parentLookupName = parsed.Segments.Length >= 2 ? StripGenericSuffix(parsed.Segments[^2]) : null;
-        string? parentQualified = parsed.Segments.Length >= 2
-            ? string.Join(".", parsed.Segments[..^1].Select(StripGenericSuffix))
-            : null;
-
         if (parentLookupName is not null && parentQualified is not null)
         {
-            bool lookupCtor = string.Equals(parsed.LookupName, ".ctor", StringComparison.Ordinal) ||
-                              string.Equals(parsed.LookupName, "ctor", StringComparison.OrdinalIgnoreCase);
             foreach (SymbolNameIndex index in indexes)
             {
                 foreach (ISymbol parentSymbol in index.FindTypes(parentLookupName))
@@ -237,7 +292,7 @@ internal static class SymbolQueryResolution
                         : parentType.GetMembers(parsed.LookupName);
                     foreach (ISymbol member in members)
                     {
-                        TryAddCandidate(member);
+                        tryAddCandidate(member);
                     }
                 }
             }
@@ -249,15 +304,121 @@ internal static class SymbolQueryResolution
             {
                 foreach (ISymbol symbol in index.FindAnyMember(parsed.LookupName))
                 {
-                    TryAddCandidate(symbol);
+                    tryAddCandidate(symbol);
                 }
             }
         }
+    }
 
-        return byKey.Values
-            .OrderBy(s => BuildDottedSymbolName(s), StringComparer.Ordinal)
-            .ThenBy(s => s.ToDisplayString(), StringComparer.Ordinal)
-            .ToList();
+    private static (Project[] Primary, Project[] Fallback) PartitionProjectsByOverlay(
+        Solution solution,
+        Project[] allProjects,
+        string lookupName,
+        string? parentLookupName,
+        bool lookupCtor)
+    {
+        if (allProjects.Length <= 2)
+        {
+            return (allProjects, Array.Empty<Project>());
+        }
+
+        HostedWorkspace? hosted = null;
+        foreach (HostedWorkspace candidate in WorkspaceHostStoreProvider.Current.List())
+        {
+            if (ReferenceEquals(candidate.Workspace.Solution, solution))
+            {
+                hosted = candidate;
+                break;
+            }
+        }
+
+        if (hosted is null)
+        {
+            return (allProjects, Array.Empty<Project>());
+        }
+
+        HashSet<string>? parentPaths = !string.IsNullOrWhiteSpace(parentLookupName)
+            ? hosted.OverlayIndex.TryFindPathsContainingToken(hosted.Workspace, parentLookupName)
+            : null;
+        HashSet<string>? leafPaths = !lookupCtor && IsSimpleWordToken(lookupName)
+            ? hosted.OverlayIndex.TryFindPathsContainingToken(hosted.Workspace, lookupName)
+            : null;
+
+        if (parentPaths is null && leafPaths is null)
+        {
+            return (allProjects, Array.Empty<Project>());
+        }
+
+        List<Project> primary = new();
+        List<Project> fallback = new();
+        foreach (Project project in allProjects)
+        {
+            // Already-indexed compilations are essentially free (~1 us) so always keep them in primary.
+            if (project.TryGetCompilation(out Compilation? existingComp) &&
+                existingComp is not null &&
+                SymbolNameIndex.IsCached(existingComp))
+            {
+                primary.Add(project);
+                continue;
+            }
+
+            bool hasParent = parentPaths is null;
+            bool hasLeaf = leafPaths is null;
+            foreach (Document doc in project.Documents)
+            {
+                if (string.IsNullOrWhiteSpace(doc.FilePath))
+                {
+                    continue;
+                }
+
+                string fullPath = Path.GetFullPath(doc.FilePath);
+                if (!hasParent && parentPaths!.Contains(fullPath))
+                {
+                    hasParent = true;
+                }
+
+                if (!hasLeaf && leafPaths!.Contains(fullPath))
+                {
+                    hasLeaf = true;
+                }
+
+                if (hasParent && hasLeaf)
+                {
+                    break;
+                }
+            }
+
+            if (hasParent && hasLeaf)
+            {
+                primary.Add(project);
+            }
+            else
+            {
+                fallback.Add(project);
+            }
+        }
+
+        return primary.Count == 0
+            ? (allProjects, Array.Empty<Project>())
+            : (primary.ToArray(), fallback.ToArray());
+    }
+
+    private static bool IsSimpleWordToken(string token)
+    {
+        if (string.IsNullOrEmpty(token))
+        {
+            return false;
+        }
+
+        foreach (char c in token)
+        {
+            if (!(char.IsLetterOrDigit(c) || c == '_'))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>

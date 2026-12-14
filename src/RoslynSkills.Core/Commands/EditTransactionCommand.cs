@@ -12,7 +12,7 @@ public sealed class EditTransactionCommand : IAgentCommand
 
     public CommandDescriptor Descriptor { get; } = new(
         Id: "edit.transaction",
-        Summary: "Apply a multi-file atomic edit transaction supporting named-anchor Roslyn ops (add_using, remove_using, add_member, replace_member, remove_member, replace_in_member) and exact text/span ops (replace_text, insert_text, replace_span, set_content) with solution diagnostics, optional format, and optional dry-run.",
+        Summary: "Apply a multi-file atomic edit transaction supporting named-anchor Roslyn ops (add_using, remove_using, add_member, replace_member, remove_member, replace_in_member), file creation (create_file), and exact text/span ops (replace_text, insert_text, replace_span, set_content) with solution diagnostics, optional format, and optional dry-run.",
         InputSchemaVersion: "1.0",
         OutputSchemaVersion: "1.0",
         MutatesState: true,
@@ -42,17 +42,23 @@ public sealed class EditTransactionCommand : IAgentCommand
         }
 
         string? defaultFilePath = TryGetOptionalString(input, "file_path");
-        if (!string.IsNullOrWhiteSpace(defaultFilePath) &&
-            !File.Exists(Path.GetFullPath(defaultFilePath)))
-        {
-            errors.Add(new CommandError("file_not_found", $"File '{Path.GetFullPath(defaultFilePath)}' does not exist."));
-        }
+        HashSet<string> createdInTransaction = new(StringComparer.OrdinalIgnoreCase);
 
         int index = 0;
         foreach (JsonElement operationElement in operationsProperty.EnumerateArray())
         {
-            ValidateOperation(operationElement, index, defaultFilePath, errors);
+            ValidateOperation(operationElement, index, defaultFilePath, createdInTransaction, errors);
             index++;
+        }
+
+        if (!string.IsNullOrWhiteSpace(defaultFilePath))
+        {
+            string fullDefaultPath = Path.GetFullPath(defaultFilePath);
+            if (!File.Exists(fullDefaultPath) && !createdInTransaction.Contains(fullDefaultPath) &&
+                !errors.Any(e => string.Equals(e.Code, "file_not_found", StringComparison.Ordinal)))
+            {
+                errors.Add(new CommandError("file_not_found", $"File '{fullDefaultPath}' does not exist."));
+            }
         }
 
         InputParsing.ValidateOptionalBool(input, "apply", errors);
@@ -227,7 +233,7 @@ public sealed class EditTransactionCommand : IAgentCommand
 
             string originalText = state.Original.ToString();
             string currentText = state.Current.ToString();
-            bool changed = !string.Equals(originalText, currentText, StringComparison.Ordinal);
+            bool changed = state.IsNewFile || !string.Equals(originalText, currentText, StringComparison.Ordinal);
             int[] changedLines = changed
                 ? ComputeChangedLines(state.Original, state.Current)
                 : Array.Empty<int>();
@@ -245,7 +251,8 @@ public sealed class EditTransactionCommand : IAgentCommand
                     UpdatedText: currentText,
                     Encoding: state.Snapshot.Encoding,
                     OriginalBytes: state.Snapshot.OriginalBytes,
-                    ExpectedOriginalSha256: state.Snapshot.ContentSha256));
+                    ExpectedOriginalSha256: state.Snapshot.ContentSha256,
+                    IsNewFile: state.IsNewFile));
             }
         }
 
@@ -345,9 +352,10 @@ public sealed class EditTransactionCommand : IAgentCommand
             fileSummaries.Add(new
             {
                 file_path = state.FilePath,
+                created = state.IsNewFile && wroteFile,
                 changed,
                 wrote_file = wroteFile,
-                original_sha256 = state.Snapshot.ContentSha256,
+                original_sha256 = state.IsNewFile ? null : state.Snapshot.ContentSha256,
                 current_sha256 = currentSha256,
                 changed_line_count = changedLines.Length,
                 changed_lines = changedLines,
@@ -357,10 +365,11 @@ public sealed class EditTransactionCommand : IAgentCommand
             });
         }
 
+        bool hasNewFiles = preparedStates.Any(p => p.State.IsNewFile && writtenPathSet.Contains(p.State.FilePath));
         object hotWorkspaceRefresh = await HotWorkspaceEditRefresh.RefreshAfterWriteAsync(
                 writtenPaths,
                 wroteFile: writtenPaths.Count > 0,
-                allowAddDocuments: false,
+                allowAddDocuments: hasNewFiles,
                 cancellationToken)
             .ConfigureAwait(false);
 
@@ -458,6 +467,7 @@ public sealed class EditTransactionCommand : IAgentCommand
         JsonElement operationElement,
         int index,
         string? defaultFilePath,
+        HashSet<string> createdInTransaction,
         List<CommandError> errors)
     {
         if (operationElement.ValueKind != JsonValueKind.Object)
@@ -475,17 +485,41 @@ public sealed class EditTransactionCommand : IAgentCommand
             return;
         }
 
+        if (!TryGetOperationKind(operationElement, index, errors, out string operationKind))
+        {
+            return;
+        }
+
         string normalizedFilePath = Path.GetFullPath(filePath);
-        if (!File.Exists(normalizedFilePath))
+        bool existsOnDisk = File.Exists(normalizedFilePath);
+        bool existsInTx = existsOnDisk || createdInTransaction.Contains(normalizedFilePath);
+        bool createIfMissing = string.Equals(operationKind, "create_file", StringComparison.Ordinal) ||
+                               (string.Equals(operationKind, "set_content", StringComparison.Ordinal) &&
+                                InputParsing.GetOptionalBool(operationElement, "create_if_missing", defaultValue: false));
+
+        if (string.Equals(operationKind, "create_file", StringComparison.Ordinal))
+        {
+            InputParsing.ValidateOptionalBool(operationElement, "overwrite", errors);
+            bool overwrite = InputParsing.GetOptionalBool(operationElement, "overwrite", defaultValue: false);
+            if (existsInTx && !overwrite)
+            {
+                errors.Add(new CommandError(
+                    "file_already_exists",
+                    $"Operation at index {index} create_file target '{normalizedFilePath}' already exists. Pass overwrite=true to replace it."));
+                return;
+            }
+
+            createdInTransaction.Add(normalizedFilePath);
+        }
+        else if (createIfMissing)
+        {
+            createdInTransaction.Add(normalizedFilePath);
+        }
+        else if (!existsInTx)
         {
             errors.Add(new CommandError(
                 "file_not_found",
                 $"Operation at index {index} references file '{normalizedFilePath}' which does not exist."));
-            return;
-        }
-
-        if (!TryGetOperationKind(operationElement, index, errors, out string operationKind))
-        {
             return;
         }
 
@@ -494,7 +528,12 @@ public sealed class EditTransactionCommand : IAgentCommand
 
         switch (operationKind)
         {
+            case "create_file":
+                TryGetRequiredOperationStringAlias(operationElement, ["content", "new_content", "code"], index, errors, allowEmpty: true, out _);
+                break;
+
             case "set_content":
+                InputParsing.ValidateOptionalBool(operationElement, "create_if_missing", errors);
                 TryGetRequiredOperationStringAlias(operationElement, ["new_content", "content", "code"], index, errors, allowEmpty: true, out _);
                 break;
 
@@ -531,7 +570,7 @@ public sealed class EditTransactionCommand : IAgentCommand
                 {
                     errors.Add(new CommandError(
                         "invalid_input",
-                        $"Operation at index {index} has unsupported operation '{operationKind}'. Supported values: add_using, remove_using, add_member, replace_member, remove_member, replace_in_member, replace_text, insert_text, replace_span, set_content."));
+                        $"Operation at index {index} has unsupported operation '{operationKind}'. Supported values: add_using, remove_using, add_member, replace_member, remove_member, replace_in_member, create_file, replace_text, insert_text, replace_span, set_content."));
                 }
 
                 break;
@@ -598,26 +637,44 @@ public sealed class EditTransactionCommand : IAgentCommand
         CancellationToken cancellationToken)
     {
         string filePath = Path.GetFullPath(TryGetOptionalString(operationElement, "file_path") ?? defaultFilePath!);
+        TryGetOperationKind(operationElement, index, errors: null, out string operationKind);
         if (!fileStates.TryGetValue(filePath, out TransactionFileState? state))
         {
-            FileTextSnapshot snapshot = await EditFileText.ReadAsync(filePath, cancellationToken).ConfigureAwait(false);
-            state = new TransactionFileState(snapshot);
+            if (File.Exists(filePath))
+            {
+                FileTextSnapshot snapshot = await EditFileText.ReadAsync(filePath, cancellationToken).ConfigureAwait(false);
+                state = new TransactionFileState(snapshot, isNewFile: false);
+            }
+            else
+            {
+                string defaultLineEnding = OperatingSystem.IsWindows() ? "\r\n" : "\n";
+                FileTextSnapshot emptySnapshot = new(
+                    FilePath: filePath,
+                    Text: string.Empty,
+                    Encoding: EditFileText.Utf8NoBom,
+                    LineEnding: defaultLineEnding,
+                    HasCrLf: false,
+                    HasBareLf: false,
+                    ContentSha256: EditFileText.ComputeSha256(Array.Empty<byte>()),
+                    OriginalBytes: Array.Empty<byte>());
+                state = new TransactionFileState(emptySnapshot, isNewFile: true);
+            }
+
             fileStates.Add(filePath, state);
         }
 
-        TryGetOperationKind(operationElement, index, errors: null, out string operationKind);
         string? opExpectedHash = TryGetExpectedHash(operationElement);
         if (opExpectedHash is not null &&
-            !string.Equals(state.Snapshot.ContentSha256, opExpectedHash, StringComparison.OrdinalIgnoreCase))
+            (state.IsNewFile || !string.Equals(state.Snapshot.ContentSha256, opExpectedHash, StringComparison.OrdinalIgnoreCase)))
         {
             CommandError hashError = new(
                 "content_hash_mismatch",
-                $"Operation {index} content hash precondition failed for '{state.FilePath}': expected sha256 '{opExpectedHash}', actual '{state.Snapshot.ContentSha256}'.",
+                $"Operation {index} content hash precondition failed for '{state.FilePath}': expected sha256 '{opExpectedHash}', actual '{(state.IsNewFile ? "<new_file>" : state.Snapshot.ContentSha256)}'.",
                 new
                 {
                     file_path = state.FilePath,
                     expected_sha256 = opExpectedHash,
-                    actual_sha256 = state.Snapshot.ContentSha256,
+                    actual_sha256 = state.IsNewFile ? null : state.Snapshot.ContentSha256,
                 });
             return OperationOutcome.Failed(
                 BuildOperationData(index, operationKind, state.FilePath, changed: false, changedLines: Array.Empty<int>(), hashError),
@@ -631,6 +688,7 @@ public sealed class EditTransactionCommand : IAgentCommand
 
         return operationKind switch
         {
+            "create_file" => ApplyCreateFile(operationElement, index, state),
             "set_content" => ApplySetContent(operationElement, index, state),
             "replace_text" => ApplyReplaceText(operationElement, index, state),
             "insert_text" => ApplyInsertText(operationElement, index, state),
@@ -688,6 +746,30 @@ public sealed class EditTransactionCommand : IAgentCommand
             typeName: result.TypeName,
             memberName: result.MemberName,
             targetNamespace: result.TargetNamespace));
+    }
+
+    private static OperationOutcome ApplyCreateFile(
+        JsonElement operationElement,
+        int index,
+        TransactionFileState state)
+    {
+        string rawNewContent = GetOperationStringAlias(operationElement, "content", "new_content", "code");
+        string normalizedContent = state.IsNewFile
+            ? rawNewContent
+            : NormalizeTextForFile(state.Snapshot, rawNewContent);
+        SourceText before = state.Current;
+        SourceText after = SourceText.From(normalizedContent, state.Snapshot.Encoding);
+        bool changed = state.IsNewFile || !string.Equals(before.ToString(), after.ToString(), StringComparison.Ordinal);
+        int[] changedLines = changed ? ComputeChangedLines(before, after) : Array.Empty<int>();
+        state.Current = after;
+
+        return OperationOutcome.Succeeded(BuildOperationData(
+            index,
+            "create_file",
+            state.FilePath,
+            changed,
+            changedLines,
+            error: null));
     }
 
     private static OperationOutcome ApplySetContent(
@@ -947,7 +1029,14 @@ public sealed class EditTransactionCommand : IAgentCommand
             foreach (HostedWorkspace hosted in store.List())
             {
                 if (hosted.Workspace.Solution is { } hostedSolution &&
-                    states.Any(state => hosted.TrackedSourcePaths.Contains(state.FilePath, pathComparer)))
+                    states.Any(state =>
+                        hosted.TrackedSourcePaths.Contains(state.FilePath, pathComparer) ||
+                        (state.IsNewFile &&
+                         StaticAnalysisWorkspace.FindContainingProjectsForNewSourceFile(
+                             hostedSolution,
+                             state.FilePath,
+                             hosted.IncludeGenerated,
+                             hosted.ProjectSourceRules).Count > 0)))
                 {
                     baseSolution = hostedSolution;
                     workspaceContext = BuildHostedWorkspaceContext(hosted, hosted.Handle);
@@ -958,11 +1047,11 @@ public sealed class EditTransactionCommand : IAgentCommand
 
         if (baseSolution is null)
         {
-            TransactionFileState? firstSourceFile = states.FirstOrDefault(s => CommandLanguageServices.IsSupportedSourceFile(s.FilePath));
-            if (firstSourceFile is not null)
+            TransactionFileState? firstExistingSource = states.FirstOrDefault(s => !s.IsNewFile && CommandLanguageServices.IsSupportedSourceFile(s.FilePath));
+            if (firstExistingSource is not null)
             {
                 CommandFileAnalysis analysis = await CommandFileAnalysis.LoadAsync(
-                        firstSourceFile.FilePath,
+                        firstExistingSource.FilePath,
                         cancellationToken,
                         workspacePath,
                         workspaceHandle)
@@ -971,6 +1060,16 @@ public sealed class EditTransactionCommand : IAgentCommand
                 if (analysis.Document is not null)
                 {
                     baseSolution = analysis.Document.Project.Solution;
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(workspacePath))
+            {
+                (StaticAnalysisWorkspace? loaded, _) = await StaticAnalysisWorkspace
+                    .LoadAsync(workspacePath, includeGenerated: false, maxFiles: 50_000, cancellationToken)
+                    .ConfigureAwait(false);
+                if (loaded?.Solution is not null)
+                {
+                    baseSolution = loaded.Solution;
                 }
             }
         }
@@ -987,6 +1086,25 @@ public sealed class EditTransactionCommand : IAgentCommand
             Document[] docs = SolutionEditSupport.FindDocumentsByPath(updatedSolution, state.FilePath).ToArray();
             if (docs.Length == 0)
             {
+                if (state.IsNewFile && !useOriginalText && CommandLanguageServices.IsSupportedSourceFile(state.FilePath))
+                {
+                    IReadOnlyList<Project> containingProjects = StaticAnalysisWorkspace.FindContainingProjectsForNewSourceFile(
+                        updatedSolution,
+                        state.FilePath);
+                    foreach (Project project in containingProjects)
+                    {
+                        Project? liveProject = updatedSolution.GetProject(project.Id);
+                        if (liveProject is null)
+                        {
+                            continue;
+                        }
+
+                        Document added = liveProject.AddDocument(Path.GetFileName(state.FilePath), state.Current, filePath: state.FilePath);
+                        updatedSolution = added.Project.Solution;
+                        affectedDocumentIds.Add(added.Id);
+                    }
+                }
+
                 continue;
             }
 
@@ -999,6 +1117,13 @@ public sealed class EditTransactionCommand : IAgentCommand
 
         if (affectedDocumentIds.Count == 0)
         {
+            // During the pre-edit pass of abort_on_new_errors for a transaction that only creates new files,
+            // there were 0 errors in those files before creation.
+            if (useOriginalText && states.All(s => s.IsNewFile))
+            {
+                return (Array.Empty<Diagnostic>(), workspaceContext);
+            }
+
             return (null, workspaceContext);
         }
 
@@ -1499,10 +1624,11 @@ public sealed class EditTransactionCommand : IAgentCommand
 
     private sealed class TransactionFileState
     {
-        public TransactionFileState(FileTextSnapshot snapshot)
+        public TransactionFileState(FileTextSnapshot snapshot, bool isNewFile = false)
         {
             Snapshot = snapshot;
             FilePath = snapshot.FilePath;
+            IsNewFile = isNewFile;
             Original = SourceText.From(snapshot.Text, snapshot.Encoding);
             Current = Original;
         }
@@ -1510,6 +1636,8 @@ public sealed class EditTransactionCommand : IAgentCommand
         public FileTextSnapshot Snapshot { get; }
 
         public string FilePath { get; }
+
+        public bool IsNewFile { get; }
 
         public SourceText Original { get; }
 

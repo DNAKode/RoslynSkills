@@ -42,6 +42,73 @@ internal sealed record WarmupProgressSnapshot(
 internal static class HotWorkspaceWarmup
 {
     private static readonly ConditionalWeakTable<Solution, WarmupState> ActiveWarmups = new();
+    private static readonly object ForegroundGate = new();
+    private static int ActiveForegroundRequests;
+    private static TaskCompletionSource<bool> ForegroundIdleTcs = CreateCompletedIdleTcs();
+
+    private static TaskCompletionSource<bool> CreateCompletedIdleTcs()
+    {
+        TaskCompletionSource<bool> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        tcs.TrySetResult(true);
+        return tcs;
+    }
+
+    /// <summary>
+    /// Marks a foreground query as active so background warmup yields between units of work instead of
+    /// competing with interactive tool calls for CPU and Roslyn compilation locks.
+    /// </summary>
+    public static IDisposable EnterForegroundWork()
+    {
+        lock (ForegroundGate)
+        {
+            if (ActiveForegroundRequests++ == 0)
+            {
+                ForegroundIdleTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
+
+        return new ForegroundScope();
+    }
+
+    private static void ExitForegroundWork()
+    {
+        lock (ForegroundGate)
+        {
+            if (ActiveForegroundRequests > 0 && --ActiveForegroundRequests == 0)
+            {
+                ForegroundIdleTcs.TrySetResult(true);
+            }
+        }
+    }
+
+    internal static Task WaitIfForegroundBusyAsync(CancellationToken cancellationToken)
+    {
+        Task waitTask;
+        lock (ForegroundGate)
+        {
+            if (ActiveForegroundRequests == 0)
+            {
+                return Task.CompletedTask;
+            }
+
+            waitTask = ForegroundIdleTcs.Task;
+        }
+
+        return waitTask.WaitAsync(cancellationToken);
+    }
+
+    private sealed class ForegroundScope : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            {
+                ExitForegroundWork();
+            }
+        }
+    }
 
     public static bool IsDisabled()
         => string.Equals(Environment.GetEnvironmentVariable("ROSLYNSKILLS_WARMUP")?.Trim(), "off", StringComparison.OrdinalIgnoreCase);
@@ -241,14 +308,23 @@ internal static class HotWorkspaceWarmup
     {
         try
         {
-            int maxParallelism = Math.Clamp(Environment.ProcessorCount / 2, 1, 4);
+            // Keep background warmup whisper-quiet (max 2 threads) and yield between units whenever foreground
+            // requests are active so interactive queries never stall behind background compilation/call-site work.
+            int maxParallelism = Math.Clamp(Environment.ProcessorCount / 4, 1, 2);
 
-            // 0. Warm the in-memory overlay trigram + token index immediately (fast pure-text pass, ~30-80ms on 600 files)
-            //    so ctx.search_text / ctx.read_window are zero-disk before semantic compilations even finish.
+            // 0. Ensure the in-memory overlay trigram + token index is synced (no-op if preload already warmed it).
             if (workspace is not null && overlayIndex is not null)
             {
                 tracker.SetPhase("overlay_index");
-                int indexed = overlayIndex.Warm(workspace, cancellationToken);
+                int indexed = overlayIndex.IndexedDocumentCount > 0
+                    ? overlayIndex.IndexedDocumentCount
+                    : overlayIndex.Warm(workspace, cancellationToken);
+                if (overlayIndex.IndexedDocumentCount > 0)
+                {
+                    overlayIndex.SyncWithWorkspace(workspace, cancellationToken);
+                    indexed = overlayIndex.IndexedDocumentCount;
+                }
+
                 tracker.SetDocumentsIndexed(indexed);
             }
 
@@ -269,6 +345,7 @@ internal static class HotWorkspaceWarmup
             while (remaining.Count > 0)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                await WaitIfForegroundBusyAsync(cancellationToken).ConfigureAwait(false);
                 List<Project> wave = new();
                 for (int i = remaining.Count - 1; i >= 0; i--)
                 {
@@ -295,6 +372,7 @@ internal static class HotWorkspaceWarmup
                     await waveGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                     try
                     {
+                        await WaitIfForegroundBusyAsync(cancellationToken).ConfigureAwait(false);
                         Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
                         _ = compilation?.GetDeclarationDiagnostics(cancellationToken);
                         tracker.IncrementProjectsWarmed();
@@ -321,10 +399,12 @@ internal static class HotWorkspaceWarmup
             // 1b. Build the per-compilation SymbolNameIndex (type/member names, positional-record properties) so
             //     `--symbol Type.Member` resolves by dictionary lookup instead of a declaration scan.
             tracker.SetPhase("symbol_index");
-            Parallel.ForEach(
-                compiled,
-                new ParallelOptions { MaxDegreeOfParallelism = maxParallelism, CancellationToken = cancellationToken },
-                pair => _ = SymbolNameIndex.GetOrCreate(pair.Compilation, cancellationToken));
+            foreach ((Project _, Compilation compilation) in compiled)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await WaitIfForegroundBusyAsync(cancellationToken).ConfigureAwait(false);
+                _ = SymbolNameIndex.GetOrCreate(compilation, cancellationToken);
+            }
 
             // 2. Warm Roslyn's internal SymbolFinder declaration index and per-document SyntaxTreeIndex so the first
             //    `nav.find_references` (positional or --symbol) does not pay the cold multi-second index build.
@@ -336,6 +416,7 @@ internal static class HotWorkspaceWarmup
                     await declGate.WaitAsync(cancellationToken).ConfigureAwait(false);
                     try
                     {
+                        await WaitIfForegroundBusyAsync(cancellationToken).ConfigureAwait(false);
                         _ = await SymbolFinder
                             .FindDeclarationsAsync(pair.Project, "__RoslynSkillsWarmupProbe__", ignoreCase: false, SymbolFilter.Type, cancellationToken)
                             .ConfigureAwait(false);
@@ -350,6 +431,7 @@ internal static class HotWorkspaceWarmup
 
             if (referenceIndexProbe is not null)
             {
+                await WaitIfForegroundBusyAsync(cancellationToken).ConfigureAwait(false);
                 // A rare metadata type triggers SyntaxTreeIndex construction for every document in the solution
                 // without matching user code or binding semantic models.
                 _ = await SymbolFinder
@@ -383,16 +465,34 @@ internal static class HotWorkspaceWarmup
                 }
             }
 
-            ParallelOptions parallelOptions = new()
+            const int callSiteBatchSize = 8;
+            for (int offset = 0; offset < treesToWarm.Count; offset += callSiteBatchSize)
             {
-                MaxDegreeOfParallelism = maxParallelism,
-                CancellationToken = cancellationToken,
-            };
-
-            Parallel.ForEach(treesToWarm, parallelOptions, item =>
-            {
-                _ = CallSiteAnalysis.GetCallSites(item.Compilation, item.Tree, includeObjectCreations: true, cancellationToken);
-            });
+                cancellationToken.ThrowIfCancellationRequested();
+                await WaitIfForegroundBusyAsync(cancellationToken).ConfigureAwait(false);
+                int end = Math.Min(treesToWarm.Count, offset + callSiteBatchSize);
+                if (end - offset == 1 || maxParallelism == 1)
+                {
+                    for (int i = offset; i < end; i++)
+                    {
+                        (Compilation comp, SyntaxTree tree) = treesToWarm[i];
+                        _ = CallSiteAnalysis.GetCallSites(comp, tree, includeObjectCreations: true, cancellationToken);
+                    }
+                }
+                else
+                {
+                    ParallelOptions parallelOptions = new()
+                    {
+                        MaxDegreeOfParallelism = maxParallelism,
+                        CancellationToken = cancellationToken,
+                    };
+                    Parallel.For(offset, end, parallelOptions, i =>
+                    {
+                        (Compilation comp, SyntaxTree tree) = treesToWarm[i];
+                        _ = CallSiteAnalysis.GetCallSites(comp, tree, includeObjectCreations: true, cancellationToken);
+                    });
+                }
+            }
 
             tracker.Complete();
         }
